@@ -97,6 +97,49 @@ class GuardResult:
     theorem_count: int = 0
 
 
+def visible_source(source):
+    """Mask comments without changing line boundaries or joining adjacent tokens."""
+    depth = 0
+    visible = []
+    line_comment = False
+    for token in re.split(r"(/-|-/|--|\n)", source):
+        if token == "\n":
+            line_comment = False
+            visible.append(token)
+        elif line_comment:
+            continue
+        elif token == "/-":
+            depth += 1
+            visible.append(" ")
+        elif token == "-/":
+            if not depth:
+                return None
+            depth -= 1
+        elif not depth:
+            if token == "--":
+                line_comment = True
+            else:
+                visible.append(token)
+    return None if depth else "".join(visible)
+
+
+def signature_present(source, signature):
+    """Require the generated declaration, including its exact multi-line type."""
+    visible = visible_source(source)
+    if visible is None:
+        return False
+    signature = signature.replace("\r\n", "\n")
+    visible = visible.replace("\r\n", "\n")
+    declaration = r"^[ \t]*" + re.escape(signature) + r"\s+:=(?=\s|$)"
+    if len(re.findall(declaration, visible, re.M)) != 1:
+        return False
+    name = re.match(r"theorem ([\w.']+)", signature)
+    if name:
+        same_name = r"\b(?:theorem|lemma|def|abbrev)\s+" + re.escape(name[1]) + r"(?![\w.'])"
+        return len(re.findall(same_name, visible)) == 1
+    return True
+
+
 def normalize_sublemma_hygiene(code: str) -> str:
     """Downgrade global `@[simp]` to `@[local simp]` inside isolated sub-lemma blocks."""
     return _GLOBAL_SIMP_RE.sub("@[local simp]", code)
@@ -149,8 +192,8 @@ def check_lean_source(
                 "ResearchSupport.GRH" in allowed_imports
                 and mod.startswith("ResearchSupport.GRHSource.")
             )
-            community_ok = bool(_COMMUNITY_MODULE_RE.fullmatch(mod)) and mod != target_module
-            if not (base_ok or listed_ok or community_ok):
+            community_ok = bool(_COMMUNITY_MODULE_RE.fullmatch(mod))
+            if mod == target_module or not (base_ok or listed_ok or community_ok):
                 errors.append(f"line {idx + 1}: import {mod} is not allowed")
         idx += 1
 

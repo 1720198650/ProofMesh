@@ -100,7 +100,8 @@ def run_flow(base):
     merged = fetch(base, "/merged")
     assert merged["status"] in ("MERGED", "PREFLIGHT_PASSED"), merged
     source = merged["merged_source"]
-    guard = check_lean_source(source, allow_sorry=False, forbid_global_simp=True, allowed_imports=set(), target_module=MODULE)
+    guard = check_lean_source(source, allow_sorry=False, forbid_global_simp=True,
+                              allowed_imports=set(handoff.get("allowed_imports", ())), target_module=MODULE)
     assert guard.ok and guard.theorem_count == 5, guard
     return merged
 

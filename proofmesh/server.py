@@ -132,13 +132,14 @@ def main():
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
-        service = ProofMeshService(db, Verifier(args.verifier_backend))
+        service = ProofMeshService(db, Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks))
         if args.seed_demo:
             seed_demo(service)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token) as server:

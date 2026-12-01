@@ -34,6 +34,8 @@ def tool_definition(name):
         schema = {"type": "string"}
         if key == "child_specs":
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": 2, "maxItems": 4}
+        elif key == "helpers":
+            schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key == "release":
             schema = {"type": "boolean"}
         elif key == "failure_class":

@@ -10,7 +10,7 @@ from dataclasses import asdict
 
 from .db import FAILURE_CLASSES, ProofMeshDB
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene
-from .merger import import_header, merge_task, obligation
+from .merger import import_header, merge_task, obligation, theorem_signature
 from .verifier import Verifier
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
@@ -29,36 +29,58 @@ def identifier(value):
     return value
 
 
-def proposition(value):
-    value = string(value, "closed proposition", 8192).strip()
-    if len(value.splitlines()) != 1 or any(t in value for t in ("--", "/-", "-/", ":=")):
-        raise ValueError("expected a single-line closed proposition")
-    guard = check_lean_source("theorem goal : " + value + " := by trivial")
+def proposition(value, allowed_imports=None):
+    value = string(value, "closed proposition", 16 * 1024).strip().replace("\r\n", "\n")
+    if any(t in value for t in ("--", "/-", "-/")):
+        raise ValueError("comments are forbidden in a closed proposition")
+    # A member-supplied expression must not close the generated type delimiter.
+    # Lean character literals may themselves contain a parenthesis.
+    depth = 0
+    for match in re.finditer(r"(?<![\w'])'(?:\\.|[^'\\\n])'|[()]", value):
+        token = match.group()
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth < 0:
+                break
+    if depth:
+        raise ValueError("unbalanced parentheses in closed proposition")
+    guard = check_lean_source(f"theorem goal : (\n{value}\n) := by trivial",
+                              allowed_imports=set(allowed_imports or ()))
     if not guard.ok:
         raise ValueError("; ".join(guard.errors))
     return value
 
 
-def modules(values, target):
+def module_names(values):
     if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(
             r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*", v) for v in values):
         raise ValueError("invalid imports")
-    result = check_lean_source(import_header(values) + "theorem goal : True := by trivial",
-                               allowed_imports=set(), target_module=target)
-    if not result.ok:
-        raise ValueError("; ".join(result.errors))
     return sorted(set(values))
 
 
-def child_nodes(specs, imports, target):
+def modules(values, target, allowed_imports=None):
+    values = module_names(values)
+    result = check_lean_source(import_header(values) + "theorem goal : True := by trivial",
+                               allowed_imports=set(allowed_imports or ()), target_module=target)
+    if not result.ok:
+        raise ValueError("; ".join(result.errors))
+    return values
+
+
+def child_nodes(specs, imports, target, allowed_imports=None):
     if not isinstance(specs, list) or not 2 <= len(specs) <= 4:
         raise ValueError("a refinement requires 2 to 4 child specs")
     children = []
     for spec in specs:
         if not isinstance(spec, dict) or not isinstance(spec.get("imports", []), list):
             raise ValueError("invalid child spec")
-        children.append(dict(node_id=identifier(spec.get("node_id")), statement=proposition(spec.get("statement")),
-                             imports=modules(imports + spec.get("imports", []), target)))
+        children.append(dict(
+            node_id=identifier(spec.get("node_id")),
+            statement=proposition(spec.get("statement"), allowed_imports),
+            imports=modules(imports + spec.get("imports", []), target, allowed_imports),
+        ))
     if len({c["node_id"] for c in children}) != len(children):
         raise ValueError("duplicate child identifier")
     return children
@@ -111,29 +133,37 @@ class ProofMeshService:
         self.verifier = verifier or Verifier()
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
-                    child_specs=None, glue_proof=None):
+                    child_specs=None, glue_proof=None, helpers="", allowed_imports=None):
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
         task_id = identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
         root = identifier(root_node_id if root_node_id is not None else "root_" + uuid.uuid4().hex)
-        statement = proposition(frozen_statement)
-        imports = modules([] if imports is None else imports, module_name)
-        children = [] if child_specs is None else child_nodes(child_specs, imports, module_name)
+        imports = module_names([] if imports is None else imports)
+        permitted = set(imports)
+        if allowed_imports is not None:
+            permitted.update(module_names(allowed_imports))
+        imports = modules(imports, module_name, permitted)
+        statement = proposition(frozen_statement, permitted)
+        helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
+        children = [] if child_specs is None else child_nodes(child_specs, imports, module_name, permitted)
+        if helpers.strip() and not children:
+            raise ValueError("initial helpers require a glue proof")
         if bool(children) != (glue_proof is not None):
             raise ValueError("initial children and glue_proof must be supplied together")
         result = None
         if children:
             source, sig = obligation(module_name, statement, self._imports(imports, children),
-                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children)
-            result = self.verifier.verify(source, sig, target_module=module_name)
+                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children, helpers)
+            result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
-            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
-                            VALUES(?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports), self.verifier.backend))
-            conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof)
-                            VALUES(?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
-                                                     "DECOMPOSED" if children else "OPEN", glue_proof))
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
+                            VALUES(?,?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports),
+                                                     self.verifier.backend, json.dumps(sorted(permitted))))
+            conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
+                            VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
+                                                     "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
             add_children(conn, task_id, root, children)
             if result:
                 record(conn, root, 0, result)
@@ -168,9 +198,10 @@ class ProofMeshService:
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, """SELECT n.*,t.module_name,t.backend FROM nodes n JOIN tasks t USING(task_id)
+        node = required(conn, """SELECT n.*,t.module_name,t.backend,t.allowed_imports FROM nodes n JOIN tasks t USING(task_id)
                                  WHERE node_id=?""", node_id)
         node["imports"] = json.loads(node["imports"])
+        node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         return node
 
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown"):
@@ -187,9 +218,11 @@ class ProofMeshService:
             conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                             harness=?,lease_epoch=lease_epoch+1 WHERE node_id=?""",
                          (agent_id, until, model_family, harness, node_id))
-            template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry")
+            template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
+                                       node_id=node_id if node["parent_node_id"] else None)
             return dict(node_id=node_id, template=template, signature=sig, lease_expires_at=until,
-                        backend=node["backend"], negative_cache=cache_entries(conn, node_id, node["version"]),
+                        backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
+                        negative_cache=cache_entries(conn, node_id, node["version"]),
                         draft_checkpoint=json.loads(node["draft_checkpoint"] or "null"))
 
     @staticmethod
@@ -228,28 +261,31 @@ class ProofMeshService:
             stop.set()
             worker.join()
 
-    def verify_draft(self, node_id, agent_id, proof_body):
-        return self._verify(node_id, agent_id, proof_body, draft=True)
+    def verify_draft(self, node_id, agent_id, proof_body, helpers=""):
+        return self._verify(node_id, agent_id, proof_body, helpers=helpers, draft=True)
 
-    def submit_proof(self, node_id, agent_id, proof_body):
-        return self._verify(node_id, agent_id, proof_body)
+    def submit_proof(self, node_id, agent_id, proof_body, helpers=""):
+        return self._verify(node_id, agent_id, proof_body, helpers=helpers)
 
-    def submit_refinement(self, node_id, agent_id, child_specs, glue_proof):
+    def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers=""):
         if child_specs is None:
             raise ValueError("missing child_specs")
-        return self._verify(node_id, agent_id, glue_proof, specs=child_specs)
+        return self._verify(node_id, agent_id, glue_proof, helpers=helpers, specs=child_specs)
 
-    def _verify(self, node_id, agent_id, body, *, draft=False, specs=None):
+    def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None):
+        helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
         body = normalize_sublemma_hygiene(string(body, "proof term", MAX_PROOF_BYTES))
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
-            children = [] if specs is None else child_nodes(specs, node["imports"], node["module_name"])
+            children = [] if specs is None else child_nodes(
+                specs, node["imports"], node["module_name"], node["allowed_imports"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?",
                          (time.time() + self.db.lease_ttl, node_id))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
-                                 body, children)
+                                 body, children, helpers, node_id=node_id if node["parent_node_id"] else None)
         with self._keep_lease_during_compile(node):
-            result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"])
+            result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
+                                          allowed_imports=node["allowed_imports"])
         final_source = None
         with self.db.transaction() as conn:
             self._owned(conn, node_id, agent_id, node["lease_epoch"])
@@ -260,9 +296,10 @@ class ProofMeshService:
             else:
                 add_children(conn, node["task_id"], node_id, children)
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
-                                lease_expires_at=NULL,contributor=? WHERE node_id=?""",
+                                verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
                              ("DECOMPOSED" if children else "VERIFIED", None if children else body,
-                              body if children else None, agent_id, node_id))
+                              body if children else None, "" if children else helpers, helpers if children else "",
+                              agent_id, node_id))
                 if not children:
                     final_source = self._merge_if_ready(conn, node)
         if final_source and self.verifier.l2_image:
@@ -277,8 +314,8 @@ class ProofMeshService:
             return None
         rows = [{**r, "imports": json.loads(r["imports"])} for r in conn.execute(
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
-        task = required(conn, "SELECT module_name,frozen_statement FROM tasks WHERE task_id=?", task_id)
-        merged = merge_task(task, rows)
+        task = required(conn, "SELECT module_name,frozen_statement,allowed_imports FROM tasks WHERE task_id=?", task_id)
+        merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
         conn.execute("UPDATE tasks SET status=?,merged_source=?,merge_error=? WHERE task_id=?",
                      ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
                       "\n".join(merged.errors) or None, task_id))
@@ -290,19 +327,21 @@ class ProofMeshService:
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
         if not task["merged_source"]:
             raise ValueError("task has no merged source")
-        sig = f"theorem {task['module_name']} : {task['frozen_statement']}"
-        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"])
+        sig = theorem_signature(task["module_name"], task["frozen_statement"])
+        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
+                                         allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
                          ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))
         return asdict(result)
 
-    def save_checkpoint(self, node_id, agent_id, partial_code, note="", release=False):
+    def save_checkpoint(self, node_id, agent_id, partial_code, note="", release=False, helpers=""):
         if not isinstance(release, bool):
             raise ValueError("release must be boolean")
         checkpoint = dict(partial_code=string(partial_code, "partial_code", MAX_PROOF_BYTES, empty=True),
-                          note=string(note, "note", 2048, empty=True), agent_id=agent_id)
+                          note=string(note, "note", 2048, empty=True), agent_id=agent_id,
+                          helpers=string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
         with self.db.transaction() as conn:
             self._owned(conn, node_id, agent_id)
             conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?

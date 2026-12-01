@@ -16,7 +16,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
-    merged_source TEXT, merge_error TEXT
+    merged_source TEXT, merge_error TEXT, allowed_imports TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS nodes (
         ('OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED')),
     claimed_by TEXT, model_family TEXT, harness TEXT, lease_expires_at REAL,
     lease_epoch INTEGER NOT NULL DEFAULT 0, verified_body TEXT, glue_proof TEXT,
-    draft_checkpoint TEXT, contributor TEXT, first_false_family TEXT, first_false_version INTEGER
+    draft_checkpoint TEXT, contributor TEXT, first_false_family TEXT, first_false_version INTEGER,
+    verified_helpers TEXT NOT NULL DEFAULT '', glue_helpers TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
 CREATE TABLE IF NOT EXISTS negative_cache (
@@ -55,6 +56,14 @@ class ProofMeshDB:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        with self.transaction() as conn:
+            if "allowed_imports" not in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}:
+                conn.execute("ALTER TABLE tasks ADD COLUMN allowed_imports TEXT NOT NULL DEFAULT '[]'")
+                conn.execute("UPDATE tasks SET allowed_imports=imports")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
+            for name in ("verified_helpers", "glue_helpers"):
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def transaction(self, *, write=True):

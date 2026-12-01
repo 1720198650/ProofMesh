@@ -7,11 +7,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .guard import check_lean_source, normalize_sublemma_hygiene
+from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present
 
 CACHE_ENV = {"LAKE_ARTIFACT_CACHE": "true", "LAKE_RESTORE_ARTIFACTS": "true"}
 LEAN_OPTIONS = ["-DmaxHeartbeats=400000", "-DautoImplicit=false"]
@@ -28,6 +29,7 @@ class VerifyResult:
     peak_rss_mb: float | None
     backend: str
     compiler_checked: bool
+    diagnostic: str = ""
 
 
 def build_l2_command(source_path, image):
@@ -43,31 +45,6 @@ def build_l2_command(source_path, image):
         image, "timeout", "--kill-after=10", "900", "lake", "env", "lean", "--threads=6",
         *LEAN_OPTIONS, "/proof.lean",
     ]
-
-
-def signature_present(source, signature):
-    """Ignore line comments and nested block comments when checking the contract."""
-    depth = 0
-    visible = []
-    line_comment = False
-    for token in re.split(r"(/-|-/|--|\n)", source):
-        if token == "\n":
-            visible.append(token)
-            line_comment = False
-        if token == "\n" or line_comment:
-            continue
-        if token == "/-":
-            depth += 1
-            visible.append(" ")
-        elif token == "-/" and depth:
-            depth -= 1
-        elif depth == 0:
-            if token == "--":
-                line_comment = True
-            else:
-                visible.append(token)
-    declaration = r"^" + re.escape(signature) + r"[ \t]+:=(?=[ \t\n]|$)"
-    return depth == 0 and len(re.findall(declaration, "".join(visible), re.M)) == 1
 
 
 def run_compiler(cmd, *, output, cwd, timeout, local):
@@ -92,23 +69,28 @@ def run_compiler(cmd, *, output, cwd, timeout, local):
 
 
 class Verifier:
-    def __init__(self, backend=None, project_dir=None, l2_image=None):
+    def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None):
+        if max_concurrency is None:
+            max_concurrency = int(os.getenv("PROOFMESH_MAX_CONCURRENT_CHECKS", "2"))
+        if type(max_concurrency) is not int or max_concurrency < 1:
+            raise ValueError("max_concurrency must be a positive integer")
+        self._compile_slots = threading.BoundedSemaphore(max_concurrency)
         self.backend = backend or ("lean" if shutil.which("lake") else "mock")
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
         self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
 
-    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None):
-        return self._check(source, expected_signature, allow_sorry, target_module, l2=False)
+    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None):
+        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False)
 
-    def preflight(self, source, expected_signature, *, target_module=None):
-        return self._check(source, expected_signature, False, target_module, l2=True)
+    def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
+        return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
 
-    def _check(self, source, signature, allow_sorry, target_module, l2):
+    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2):
         start = time.monotonic()
         source = source if l2 else normalize_sublemma_hygiene(source)
-        guard = check_lean_source(source, allowed_imports=set(), target_module=target_module,
+        guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
                                   forbid_global_simp=True, allow_sorry=allow_sorry)
         errors = list(guard.errors)
         if guard.ok and not signature_present(source, signature):
@@ -125,7 +107,8 @@ class Verifier:
                 errors.append("PROOFMESH_L2_IMAGE is required for Docker preflight")
             else:
                 try:
-                    errors, compiled, peak = self._compile(source, l2, allow_sorry)
+                    with self._compile_slots:
+                        errors, compiled, peak = self._compile(source, l2, allow_sorry)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     errors.append(str(exc))
         fact = ""
@@ -134,7 +117,8 @@ class Verifier:
                     "Lean elaborated a draft with placeholders permitted" if allow_sorry else
                     "Lean compiled the frozen theorem")
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
-                            fact, round((time.monotonic() - start) * 1000), peak, backend, compiled)
+                            fact, round((time.monotonic() - start) * 1000), peak, backend, compiled,
+                            "\n".join(errors)[:4096])
 
     def _compile(self, source, l2, allow_sorry):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
@@ -149,7 +133,7 @@ class Verifier:
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
                                       timeout=930 if l2 else 120, local=not l2)
             output.seek(0)
-            diagnostic = output.read(4096).decode(errors="replace").strip()
+            diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:
                 lean_error = code == 1 and bool(re.search(r"\.lean:\d+:\d+: error", diagnostic))
                 return [diagnostic or f"compiler process exited with code {code}"], lean_error, peak
