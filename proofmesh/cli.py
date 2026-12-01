@@ -111,7 +111,7 @@ def init_tokens(args):
     names = [name.strip() for name in names]
     if any(not name or ":" in name for name in names) or len(set(names)) != len(names):
         raise ValueError("member names must be nonempty, unique, and contain no colon")
-    tokens = {secrets.token_urlsafe(32): {"member_id": name, "role": "planner" if i == 0 else "prover"}
+    tokens = {"pm_" + secrets.token_urlsafe(32): {"member_id": name, "role": "planner" if i == 0 else "prover"}
               for i, name in enumerate(names)}
     content = json.dumps(tokens, ensure_ascii=False, indent=2)
     try:

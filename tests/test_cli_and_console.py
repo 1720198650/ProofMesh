@@ -112,7 +112,7 @@ def blackboard(tmp_path, monkeypatch):
 
 @contextmanager
 def live(svc):
-    roster = {role: secrets.token_urlsafe(32) for role in ("planner", "prover")}
+    roster = {role: "pm_" + secrets.token_urlsafe(32) for role in ("planner", "prover")}
     tokens = {k: dict(role=role, member_id=role + "-one") for role, k in roster.items()}
     with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
