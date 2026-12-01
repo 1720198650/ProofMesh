@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from contextlib import closing
 from pathlib import Path
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -12,6 +13,13 @@ from .service import MODULE, ProofMeshService, module_names, proposition, task_i
 from .verifier import Verifier
 
 
+def normalize_goldbach_statement(statement):
+    """Use ordinary infix spacing for compact Goldbach modulo expressions."""
+    if isinstance(statement, str):
+        return re.sub(r"([A-Za-z0-9_])%([ \t]*)", r"\1 % ", statement)
+    return statement
+
+
 def load_goldbach_lease(lease_path):
     gap = json.loads(Path(lease_path).read_text(encoding="utf-8"))["gap"]
     module = gap["module"]
@@ -19,7 +27,8 @@ def load_goldbach_lease(lease_path):
         raise ValueError("invalid gap module")
     imports = module_names(gap.get("imports", []))
     return dict(task_id=task_identifier(gap["id"]), module_name=module,
-                frozen_statement=proposition(gap["statement"], imports), imports=imports)
+                frozen_statement=proposition(normalize_goldbach_statement(gap["statement"]), imports),
+                imports=imports)
 
 
 class NoRedirect(HTTPRedirectHandler):

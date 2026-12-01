@@ -47,13 +47,14 @@ class Handler(BaseHTTPRequestHandler):
         self.role, self.member_id = "planner", None
         if self.server.credentials:
             supplied = self.headers.get("Authorization", "").encode()
+            matched = None
             for secret, identity in self.server.credentials.items():
                 if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
-                    self.role, self.member_id = identity
-                    break
-            else:
+                    matched = identity
+            if matched is None:
                 self.reply(401, {"error": "bearer token required"})
                 return False
+            self.role, self.member_id = matched
         return True
 
     def do_GET(self):
