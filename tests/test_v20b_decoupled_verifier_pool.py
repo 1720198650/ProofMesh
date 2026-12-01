@@ -157,7 +157,7 @@ def test_exhausted_leases_and_close(db):
 
 def test_rbac(db):
     keys, tokens = roster(p="planner", b="prover", a="admin", v="verifier")
-    legacy = secrets.token_urlsafe()
+    legacy = "pm_" + secrets.token_urlsafe()
     service = ProofMeshService(db, RemoteVerifier(db, "mock"))
     with team_server(service, tokens, token=legacy) as base:
         for path in ("/", "/api/tasks", "/api/leaderboard", "/api/dispatch/queue", "/mcp"):
