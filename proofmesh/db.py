@@ -1,13 +1,16 @@
 """Durable blackboard. All state transitions are serialized by SQLite itself."""
 
+import json
 import logging
 import os
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import asdict
 
 from .attribution import canonical_member
+from .verifier import VerifyResult
 
 
 FAILURE_CLASSES = (
@@ -65,6 +68,28 @@ CREATE TABLE IF NOT EXISTS contribution_sessions (
 );
 CREATE INDEX IF NOT EXISTS contrib_task_member ON contribution_sessions(task_id, member_key);
 CREATE INDEX IF NOT EXISTS contrib_node_epoch ON contribution_sessions(node_id, lease_epoch);
+CREATE TABLE IF NOT EXISTS verifier_workers (
+    worker_id TEXT PRIMARY KEY, member_id TEXT, backend TEXT NOT NULL,
+    max_concurrency INTEGER NOT NULL DEFAULT 1, active_jobs INTEGER NOT NULL DEFAULT 0,
+    capabilities TEXT NOT NULL DEFAULT '{}', last_heartbeat_at REAL NOT NULL,
+    jobs_completed INTEGER NOT NULL DEFAULT 0, jobs_failed INTEGER NOT NULL DEFAULT 0,
+    total_compile_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS verification_jobs (
+    job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
+    source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
+    allowed_imports TEXT NOT NULL DEFAULT '[]', audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
+    lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3, created_at REAL NOT NULL, started_at REAL,
+    completed_at REAL, result_json TEXT
+);
+CREATE INDEX IF NOT EXISTS vjobs_status_backend ON verification_jobs(status,backend,created_at);
+CREATE INDEX IF NOT EXISTS vjobs_lease ON verification_jobs(lease_expires_at) WHERE status='CLAIMED';
+CREATE TABLE IF NOT EXISTS verifier_host (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT NOT NULL, backend TEXT NOT NULL,
+    worker_stale_seconds REAL NOT NULL
+);
 """
 
 
@@ -87,6 +112,7 @@ class ProofMeshDB:
         if self.lease_ttl < 1:
             raise ValueError("lease_ttl must be at least one second")
         self.lock = threading.RLock()
+        self.verification_changed = threading.Condition(self.lock)
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
@@ -161,7 +187,25 @@ class ProofMeshDB:
                 ((now, row["node_id"], row["lease_epoch"]) for row in expired))
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
+        self.reclaim_expired_verification_jobs(now)
         return len(expired)
+
+    def reclaim_expired_verification_jobs(self, now=None):
+        with self.verification_changed, self.transaction() as conn:
+            now = time.time() if now is None else now
+            retried = conn.execute("""UPDATE verification_jobs SET status='QUEUED', worker_id=NULL,
+                worker_member_id=NULL, lease_expires_at=NULL WHERE status='CLAIMED' AND lease_expires_at<=?
+                AND attempts<max_attempts""", (now,)).rowcount
+            exhausted = conn.execute("""SELECT job_id,kind,backend FROM verification_jobs WHERE status='CLAIMED'
+                AND lease_expires_at<=? AND attempts>=max_attempts""", (now,)).fetchall()
+            for job in exhausted:
+                backend = "docker" if job["kind"] == "L2" else job["backend"]
+                result = VerifyResult.failure(backend, "verification job lease expired after max attempts")
+                conn.execute("""UPDATE verification_jobs SET status='EXPIRED', completed_at=?, result_json=?
+                    WHERE job_id=?""", (now, json.dumps(asdict(result)), job["job_id"]))
+            if retried or exhausted:
+                self.verification_changed.notify_all()
+            return retried + len(exhausted)
 
     def close(self):
         with self.lock:

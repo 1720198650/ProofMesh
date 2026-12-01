@@ -18,6 +18,7 @@ from .demo_task import seed_demo
 from .rpc import dispatch, error
 from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
+from .verifier_pool import LeaseConflict, RemoteVerifier
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -55,17 +56,27 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(401, {"error": "bearer token required"})
                 return False
             self.role, self.member_id = matched
+        path = urlsplit(self.path).path
+        if self.role == "verifier" and not (
+                (self.command == "GET" and path in ("/api/health", "/api/verifiers")) or path.startswith("/api/verifiers/")):
+            self.reply(403, {"error": "verifier role restricted to worker endpoints"})
+            return False
         return True
 
     def do_GET(self):
         path = urlsplit(self.path).path
-        if path == "/":
+        if path == "/" and not self.headers.get("Authorization"):
             return self.reply(200, PAGE, html=True)
         if not self.allowed():
             return
         service = self.server.service
+        if path == "/":
+            return self.reply(200, PAGE, html=True)
+        if path == "/api/verifiers":
+            return self.reply(200, service.get_cluster_verifiers())
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
+                                    "verifier_mode": getattr(service.verifier, "mode", "local"),
                                     "role": self.role, "member_id": self.member_id})
         if path == "/api/leaderboard":
             return self.reply(200, service.get_leaderboard())
@@ -101,9 +112,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
         policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
-        if path not in ("/mcp", "/api/tasks") and not (node_route or policy_route):
+        job_route = re.fullmatch(r"/api/verifiers/jobs/([^/]+)/(heartbeat|complete)", path)
+        worker_route = path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim") or job_route
+        if path not in ("/mcp", "/api/tasks") and not (node_route or policy_route or worker_route):
             return self.reply(404, {"error": "not found"})
-        if path != "/mcp" and self.role not in ("planner", "admin"):
+        if worker_route:
+            if self.role not in ("verifier", "admin") and (self.role, self.member_id) != ("planner", None):
+                return self.reply(403, {"error": "verifier role required"})
+            if getattr(self.server.service.verifier, "mode", "local") != "remote":
+                return self.reply(400, {"error": "remote verifier mode required"})
+        elif path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -119,6 +137,23 @@ class Handler(BaseHTTPRequestHandler):
             response = dispatch(service, data, member_id=self.member_id, role=self.role)
             return self.reply(202 if response is None else 200, response)
         try:
+            if worker_route:
+                if not isinstance(data, dict) or "member_id" in data:
+                    raise ValueError("expected worker arguments")
+                pool = service.verifier
+                if job_route:
+                    job_id, action = job_route.groups()
+                    if action == "heartbeat":
+                        value = pool.heartbeat_job(job_id, member_id=self.member_id, **data)
+                    else:
+                        if "result" in data:
+                            data["result_payload"] = data.pop("result")
+                        value = pool.complete_job(job_id, member_id=self.member_id, **data)
+                elif path == "/api/verifiers/heartbeat":
+                    value = pool.record_heartbeat(member_id=self.member_id, **data)
+                else:
+                    value = pool.claim_job(member_id=self.member_id, **data)
+                return self.reply(200, value)
             with authenticated_as(self.role, self.member_id):
                 if policy_route:
                     return self.reply(200, service.update_task_policy(policy_route[1], **data))
@@ -132,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, tool(node_id, **data))
                 task = service.create_task(**data)
                 self.reply(201, task)
+        except LeaseConflict as exc:
+            self.reply(409, {"error": str(exc)})
         except PermissionError as exc:
             self.reply(403, {"error": str(exc)})
         except KeyError:
@@ -154,13 +191,18 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                 member = identity.get("member_id")
                 role = identity.get("role")
                 member_identifier(member)
-                if not isinstance(secret, str) or not secret or role not in ("prover", "planner", "admin") or secret == token:
+                if (not isinstance(secret, str) or not secret or secret == token
+                        or role not in ("prover", "planner", "admin", "verifier")):
                     raise ValueError("invalid or conflicting member credential")
                 self.credentials[secret] = (role, member)
         if token:
             self.credentials[token] = ("planner", None)
         super().__init__(address, Handler)
         self.service = service
+        with service.db.transaction() as conn:
+            conn.execute("""INSERT OR REPLACE INTO verifier_host(singleton,mode,backend,worker_stale_seconds)
+                            VALUES(1,?,?,?)""", (getattr(service.verifier, "mode", "local"), service.verifier.backend,
+                                                  getattr(service.verifier, "worker_stale_seconds", 90)))
         self.origins = {f"http://{host}:{self.server_port}" for host in ("localhost", "127.0.0.1", address[0])}
         origin = os.getenv("PROOFMESH_ORIGIN")
         if origin:
@@ -176,6 +218,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
 
     def server_close(self):
         if hasattr(self, "worker"):
+            if hasattr(self.service.verifier, "close"):
+                self.service.verifier.close()
             self.stop_reconciler.set()
             self.worker.join()
         super().server_close()
@@ -187,8 +231,11 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
+    parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
+    parser.add_argument("--job-lease-ttl", type=int, default=60)
+    parser.add_argument("--remote-l2", action="store_true")
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
-    parser.add_argument("--l1-timeout", type=int, help="local compiler timeout in seconds")
+    parser.add_argument("--l1-timeout", type=int, help="L1 verification timeout in seconds")
     parser.add_argument("--l2-timeout", type=int, help="Docker preflight timeout in seconds")
     parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
@@ -202,13 +249,30 @@ def main(argv=None):
         parser.error("expected token map")
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
-        service = ProofMeshService(db, Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks,
-                                                l1_timeout=args.l1_timeout, l2_timeout=args.l2_timeout))
-        if args.seed_demo:
-            seed_demo(service)
+        timeouts = dict(l1_timeout=args.l1_timeout, l2_timeout=args.l2_timeout)
+        if args.verifier_mode == "remote":
+            verifier = RemoteVerifier(db, args.verifier_backend or "lean", job_lease_ttl=args.job_lease_ttl,
+                                      l2_enabled=args.remote_l2, **timeouts)
+        else:
+            verifier = Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks, **timeouts)
+        service = ProofMeshService(db, verifier)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens) as server:
-            logging.info("ProofMesh listening on %s:%d (%s)", args.host, server.server_port, service.verifier.backend)
-            server.serve_forever()
+            logging.info("ProofMesh listening on %s:%d (%s %s)", args.host, server.server_port,
+                         verifier.mode, verifier.backend)
+            # Remote workers must be able to claim the seed task's glue check.
+            if args.seed_demo and verifier.mode == "remote":
+                serving = threading.Thread(target=server.serve_forever)
+                serving.start()
+                try:
+                    seed_demo(service)
+                    serving.join()
+                finally:
+                    server.shutdown()
+                    serving.join()
+            else:
+                if args.seed_demo:
+                    seed_demo(service)
+                server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

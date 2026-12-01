@@ -20,7 +20,7 @@
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 9 个工具，向 Planner 和 Admin 列出全部 19 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 9 个工具，向 Planner 和 Admin 列出全部 20 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -40,6 +40,7 @@ Planner 可直接用 MCP 完成整个任务：
 | --- | --- |
 | `create_task` | 冻结原题，可选 1–8 个子题和经检查的胶水。 |
 | `get_dispatch_queue` | 预览指定模型族和标签下的排名，默认返回前 50 个开放节点。 |
+| `get_cluster_verifiers` | 查看 Host 的验证模式、节点状态、槽位和验证任务计数。 |
 | `update_task_policy` | 更新负责人、协作者、权重、标签或派发开关，返回更新后的任务元数据。 |
 | `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
 | `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
@@ -124,3 +125,14 @@ docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_
 模板使用 Linux x86_64 工具链，在构建阶段预热项目缓存。服务账户需要能找到同版本的 lake；在 systemd EnvironmentFile 配置 PATH、PROOFMESH_LEAN_PROJECT、PROOFMESH_ORIGIN 和可选的 PROOFMESH_L2_IMAGE。Caddy 使用 PROOFMESH_DOMAIN 指定对外域名。
 
 本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。
+
+
+## Host 与验证节点的边界
+
+`--verifier-mode local` 沿用内嵌验证器。`--verifier-mode remote`（或 `PROOFMESH_VERIFIER_MODE=remote`）保留任务原有的 `lean` 或 `mock` 后端。Host 先检查源码、冻结签名和审计目标，通过后把 L1、L2 或 AXIOMS 请求写入 SQLite。等待结果期间释放数据库锁。单个活动 Host 的条件变量唤醒等待结果的请求和长轮询的 Worker。
+
+`proofmesh verifier-worker` 在较高配 Linux 节点上通过出站 HTTPS 连接 Host。每个槽位领取匹配后端和检查种类的最早任务。作业租约默认 60 秒，可用 `--job-lease-ttl` 调整。Worker 在编译期间续租，Host 在到期后允许其他 Worker 接管。每次认领递增 epoch，回传结果时同时核对 worker_id、成员身份、epoch 和有效期。默认第三次认领到期后作业转为 EXPIRED。外层 L1/L2 限时包含等待可用节点的时间。成功接收结果记为 DONE，证明是否通过保存在结果中。
+
+Worker 注册与认领分别使用 `POST /api/verifiers/heartbeat` 和 `POST /api/verifiers/jobs/claim`。续租与完成使用 `POST /api/verifiers/jobs/<job_id>/heartbeat` 和 `.../complete`。这些写操作向 verifier、admin 和兼容单令牌身份开放。具名 verifier 仅可读取健康状态和池状态，并执行 Worker 操作。Host 信任持有这些凭据的节点提供的编译结果。所有已认证成员可读 `GET /api/verifiers`，或运行 `proofmesh verifiers --url "$BASE"`。默认超过 90 秒未更新心跳显示 STALE。
+
+Host 启用 `--remote-l2` 后，合并流程自动派发 L2。配置了固定 Docker 镜像的 Worker 才领取 L2。Lean 的公理审计同样可由远程 Worker 执行。官方核验仍由受控网关完成。

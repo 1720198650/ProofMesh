@@ -4,7 +4,7 @@
 
 ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
-仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 9 个，Planner 和 Admin 各 19 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 9 个，Planner 和 Admin 各 20 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
 一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
@@ -85,6 +85,25 @@ proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-back
 控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的原始署名。各窗口以冒号前的成员名合计。服务端活跃时间只计到最后一次活动，最多折算 6 分。可选的自报 Token 最多折算 4 分；一个验证叶子值 10 分。
 
 成员可用 `proofmesh leaderboard --url "$BASE"` 或 `GET /api/leaderboard` 查看全榜。房主可用 `proofmesh leaderboard --db team.sqlite3 --json` 导出，Planner 可调用 MCP 工具 `get_leaderboard`。证明提交、拆分、检查点、失败报告和 Planner 重规划均支持按增量填报 `tokens_used`、`input_tokens`、`output_tokens`。
+
+## v2.0 分布式验证池
+
+默认的 `--verifier-mode local` 在 Host 本机编译。选用 `remote` 后，低配公网 Host 只运行 Python、SQLite、调度和静态检查。多位 Planner 和 Prover 继续连接同一 MCP 地址。每台较高配 Linux 节点安装 Lean 4.36.0 和相应项目缓存，通过出站 HTTPS 长轮询领取编译任务，可位于 NAT 或防火墙后。
+
+在 Host 上生成具名凭据并启动服务，使用现有 HTTPS 反向代理公开 Host。
+
+```sh
+proofmesh init-tokens --planner alice,bob --provers chen,lin --verifiers v1,v2 --admins lead --out pool-members.json
+proofmesh serve --db team.sqlite3 --tokens-file pool-members.json --verifier-mode remote
+```
+
+在各验证节点的私有环境中设置 Host 基址 `BASE`、该节点的 `PROOFMESH_TOKEN` 和 `PROOFMESH_LEAN_PROJECT`。下例用于 v1，第二台使用自己的令牌和节点 ID。
+
+```sh
+proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean --max-concurrency 2
+```
+
+成员可用 `proofmesh verifiers --url "$BASE"` 或看板查看节点、队列与完成数。房主可用 `proofmesh verifiers --db team.sqlite3 --json` 读取上次启动的 Host 配置和数据库快照。远程 L2 需要 Host 加 `--remote-l2`，并在至少一个 Worker 上设置预装镜像 `PROOFMESH_L2_IMAGE`。[验证节点部署](docs/ROLE_GUIDES.md#独立验证节点)
 
 ## 掉线后保留了什么
 

@@ -188,7 +188,7 @@ def test_health_roles_and_recent_task_scoped_runs(blackboard):
             with urlopen(Request(base + path, headers={"Authorization": "Bearer " + token}), timeout=5) as r:
                 return json.load(r)
         for role in tokens:
-            assert get("/api/health", tokens[role]) == {"ok": True, "backend": "mock",
+            assert get("/api/health", tokens[role]) == {"ok": True, "backend": "mock", "verifier_mode": "local",
                                                         "role": role, "member_id": role + "-one"}
         runs = get("/api/tasks/first/verifications", tokens["prover"])
         assert len(runs) == 30 and all(r["node_id"] == "fact" for r in runs)

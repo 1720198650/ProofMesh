@@ -20,6 +20,7 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
+    "get_cluster_verifiers": "Inspect verifier workers, capacity and verification jobs.",
     "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
     "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
@@ -97,6 +98,8 @@ def dispatch(service, message, *, member_id=None, role="planner"):
     rpc_id = message["id"]
     if type(rpc_id) not in (int, str):
         return error(None, -32600, "Invalid request id")
+    if role == "verifier":
+        return error(rpc_id, -32003, "verifier role cannot access MCP")
     params = message.get("params", {})
     if not isinstance(params, dict):
         return error(rpc_id, -32602, "Expected object params")

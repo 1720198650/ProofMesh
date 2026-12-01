@@ -31,6 +31,23 @@ class VerifyResult:
     compiler_checked: bool
     diagnostic: str = ""
 
+    @classmethod
+    def failure(cls, backend, message):
+        return cls(False, True, [message], message[:300], "", 0, None, backend, False, message)
+
+
+def prepare_source(source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target):
+    """Use identical static checks before local compilation or remote dispatch."""
+    source = source if l2 or audit_target else normalize_sublemma_hygiene(source)
+    guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
+                              forbid_global_simp=True, allow_sorry=allow_sorry)
+    errors = list(guard.errors)
+    if guard.ok and signature is not None and not signature_present(source, signature):
+        errors.append("expected exactly one frozen theorem signature")
+    if audit_target is not None and not re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*", audit_target):
+        errors.append("invalid target theorem name")
+    return source, guard, errors
+
 
 def build_l2_command(source_path, image, timeout=900):
     """The image contains the pinned Lake project and caches at its WORKDIR."""
@@ -92,7 +109,25 @@ def configured_timeout(value, name, fallback):
     return value
 
 
-class Verifier:
+class VerificationChecks:
+    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None):
+        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False)
+
+    def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
+        return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
+
+    def check_axioms(self, source, target_theorem, *, allowed_imports=None):
+        if not isinstance(target_theorem, str) or not target_theorem:
+            raise ValueError("expected target theorem name")
+        if self.backend != "lean":
+            raise ValueError("axiom audit requires Lean")
+        return self._check(source, None, False, target_theorem, allowed_imports, l2=False,
+                           audit_target=target_theorem)
+
+
+class Verifier(VerificationChecks):
+    mode = "local"
+
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
                  l1_timeout=None, l2_timeout=None):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
@@ -108,33 +143,13 @@ class Verifier:
         self.project_dir = project_dir or os.getenv("PROOFMESH_LEAN_PROJECT")
         self.l2_image = l2_image or os.getenv("PROOFMESH_L2_IMAGE")
 
-    def verify(self, source, expected_signature, *, allow_sorry=False, target_module=None, allowed_imports=None):
-        return self._check(source, expected_signature, allow_sorry, target_module, allowed_imports, l2=False)
-
-    def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
-        return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
-
-    def check_axioms(self, source, target_theorem, *, allowed_imports=None):
-        if not isinstance(target_theorem, str) or not target_theorem:
-            raise ValueError("expected target theorem name")
-        if self.backend != "lean":
-            raise ValueError("axiom audit requires Lean")
-        return self._check(source, None, False, target_theorem, allowed_imports, l2=False,
-                           audit_target=target_theorem)
-
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
-        source = source if l2 or audit_target else normalize_sublemma_hygiene(source)
-        guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
-                                  forbid_global_simp=True, allow_sorry=allow_sorry)
-        errors = list(guard.errors)
-        if guard.ok and signature is not None and not signature_present(source, signature):
-            errors.append("expected exactly one frozen theorem signature")
         backend = "docker" if l2 else self.backend
         if l2 and target_module:
             audit_target = target_module
-        if audit_target is not None and not re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*", audit_target):
-            errors.append("invalid target theorem name")
+        source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
+                                              l2, audit_target)
         compiled = False
         peak = None
         if not errors:

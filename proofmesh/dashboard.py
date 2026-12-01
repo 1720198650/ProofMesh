@@ -25,6 +25,9 @@ output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:non
 <header><h1>ProofMesh</h1><form id="auth"><label>访问令牌 <input type="password" id="token" autocomplete="off"></label><button>连接</button></form></header>
 <div class="row toolbar"><label>任务 <select id="tasks"></select></label><button id="refresh">刷新</button><span id="identity"></span></div>
 <output id="message" aria-live="polite"></output>
+<section id="pool" hidden><h2>验证节点池 · Verifier Pool</h2><p id="pool-summary"></p>
+<div class="table-wrap"><table><thead><tr><th>验证节点</th><th>状态</th><th>后端</th><th>运行 / 并发槽</th>
+<th>通过</th><th>失败</th><th>平均 ms</th></tr></thead><tbody id="workers"></tbody></table></div></section>
 <div id="workspace" hidden>
 <section><div class="row heading"><h2 id="name"></h2><span id="state"></span></div><div class="row" id="counts"></div>
 <div class="row toolbar" id="policy"></div>
@@ -224,11 +227,28 @@ function render(task, health, merged, credits, runs, board, dispatch, base) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 }
+function renderPool(pool) {
+  const mode = pool.verifier_mode === 'local' ? 'local 本机内嵌' : 'remote 独立验证节点池';
+  el('pool-summary').replaceChildren(element('span', mode + ' · ' +
+    Object.entries(pool.jobs).map(([status, count]) => status + ' ' + count).join(' / ')));
+  el('workers').replaceChildren(...pool.workers.map(w => {
+    const row = element('tr');
+    const runs = w.jobs_completed + w.jobs_failed;
+    for (const v of [w.worker_id, w.status, w.backend, w.active_jobs + ' / ' + w.max_concurrency,
+                     w.jobs_completed, w.jobs_failed, runs ? Math.round(w.total_compile_ms / runs) : '—'])
+      row.append(element('td', v));
+    return row;
+  }));
+  el('pool').hidden = false;
+}
 async function update() {
   const seq = ++serial;
   loading = true;
   try {
-    const [health, tasks] = await Promise.all([api('/api/health'), api('/api/tasks')]);
+    const [health, pool] = await Promise.all([api('/api/health'), api('/api/verifiers')]);
+    if (seq !== serial) return;
+    renderPool(pool);
+    const tasks = health.role === 'verifier' ? [] : await api('/api/tasks');
     if (seq !== serial) return;
     const old = el('tasks').value;
     el('tasks').replaceChildren(...tasks.map(t => {
@@ -240,7 +260,7 @@ async function update() {
     el('identity').replaceChildren(badge([health.role, health.member_id, health.backend].filter(Boolean).join(' · ')));
     const id = el('tasks').value;
     if (!id) {
-      el('message').textContent = '暂无任务';
+      el('message').textContent = health.role === 'verifier' ? '' : '暂无任务';
       el('workspace').hidden = true;
       lastView = '';
       return;
@@ -258,6 +278,7 @@ async function update() {
   } catch (e) {
     if (seq !== serial) return;
     el('workspace').hidden = true;
+    el('pool').hidden = true;
     el('identity').replaceChildren();
     el('tasks').replaceChildren();
     el('nodes').replaceChildren();

@@ -9,7 +9,8 @@
 | 单人全能（房主 + Planner + Prover） | 一台装有 Lean 的机器和一个或多个 Agent 窗口 | 在同一任务上自行拆题、证明并查看合并结果 |
 | Prover（算力／证明成员） | 一段愿意投入的时间和你的 Agent | 连上黑板，认领一个子引理 |
 | Planner（数学拆题人） | 原命题和拆题思路 | 发布子引理，让群友的 Agent 并行认领 |
-| Host / Verifier 管理员（房主） | 较高配 Linux 节点、域名和验证环境 | 通过 HTTPS 访问团队的 Lean 验证服务 |
+| 独立验证节点管理员 | 较高配 Linux 节点、固定工具链和出站 HTTPS | 启动 Worker 并在节点池看到 ONLINE |
+| Host / Verifier 管理员（单机部署） | 较高配 Linux 节点、域名和验证环境 | 通过 HTTPS 访问团队的 Lean 验证服务 |
 
 ## 模式 0：单人全能模式（同时兼任 Verifier 房主 + Planner + Prover · 3 分钟上手，随时可拉人）
 
@@ -64,7 +65,7 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 
 成员在 `submit_proof`、`submit_refinement`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
-所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 9 项，Planner 和 Admin 各有 19 项。
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 9 项，Planner 和 Admin 各有 20 项。
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 
@@ -85,3 +86,12 @@ proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlit
 
 5. 有真实租约时，在持有该文件的受控网关设置私有 LEASE_PATH、团队 BASE=https://实际域名和 planner 的 PROOFMESH_TOKEN，运行 proofmesh-import-gap "$LEASE_PATH" --url "$BASE/api/tasks"。用返回的 task_id 查询 GET /api/tasks/<task_id>，确认冻结命题和导入。租约文件留在网关。若要启用整文件预检，设置 PROOFMESH_L2_IMAGE 为本机已就绪的验证镜像；需要 toolkit 守卫时再同时配置 PROOFMESH_TOOLKIT_DIR、PROOFMESH_GOLDBACH_REPO，确认服务账户可运行 Node.js，重启 ProofMesh 使设置生效。最后报告健康检查、工具链版本和已导入的 task_id；尚无租约时报告服务已就绪。
 ```
+
+
+## 独立验证节点
+
+房主在低配公网 Host 上使用 `proofmesh init-tokens` 的 `--verifiers v1,v2` 生成具名节点令牌，并以 `proofmesh serve --verifier-mode remote --db team.sqlite3 --tokens-file members.json` 启动服务。远程模式默认派发 Lean 作业，Host 本机只需要 Python。Prover 和 Planner 沿用原有 MCP 连接。
+
+每台较高配 Linux 节点使用独立服务账户，部署相同版本的 Lean 4.36.0、Lake 项目和任务所需缓存。手动运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，用 `proofmesh verifiers --url "$BASE"` 检查 ONLINE、完成数与失败数。节点主动发出 HTTPS 请求，只需出站连通 Host。房主也可在 Host 通过 `proofmesh verifiers --db team.sqlite3` 查看。
+
+长期运行可使用 [Worker systemd 模板](../deploy/proofmesh-verifier-worker.service.example)。模板从仅管理员可读的 `/etc/proofmesh/verifier.env` 读取 `PROOFMESH_URL`（HTTPS 基址）、本节点 `PROOFMESH_TOKEN`、含固定版 Lake 的 `PATH` 和 `PROOFMESH_LEAN_PROJECT`，默认以机器名标识节点。需要 L2 时给有 Docker 运行权限的节点配置预装的 `PROOFMESH_L2_IMAGE`，并给 Host 加 `--remote-l2`。将 `--max-concurrency` 设为本机可以同时承载的编译数。

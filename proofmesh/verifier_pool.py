@@ -1,0 +1,228 @@
+"""Durable compiler queue for a single HTTP coordinator and outbound workers."""
+
+import json
+import math
+import re
+import sys
+import time
+import uuid
+from dataclasses import asdict
+
+from .db import ProofMeshDB
+from .verifier import VerificationChecks, VerifyResult, configured_timeout, prepare_source
+
+
+KINDS = ("L1", "L2", "AXIOMS")
+STATUSES = ("QUEUED", "CLAIMED", "DONE", "FAILED", "EXPIRED")
+
+
+class LeaseConflict(ValueError):
+    pass
+
+
+def worker_identity(worker_id, backend):
+    if not isinstance(worker_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", worker_id):
+        raise ValueError("invalid worker_id")
+    if backend not in ("mock", "lean"):
+        raise ValueError("backend must be lean or mock")
+
+
+def validated_result(payload):
+    if not isinstance(payload, dict) or set(payload) != VerifyResult.__dataclass_fields__.keys():
+        raise ValueError("expected VerifyResult fields")
+    result = VerifyResult(**payload)
+    if (any(type(v) is not bool for v in (result.ok, result.guard_ok, result.compiler_checked))
+            or any(not isinstance(v, str) for v in (result.backend, result.diagnostic, result.verifiable_fact,
+                                                     result.lean_error_digest))
+            or not isinstance(result.errors, list) or any(not isinstance(e, str) for e in result.errors)
+            or type(result.duration_ms) is not int or not 0 <= result.duration_ms < 2**63):
+        raise ValueError("invalid VerifyResult")
+    peak = result.peak_rss_mb
+    if peak is not None and (type(peak) not in (int, float) or not 0 <= peak <= sys.float_info.max):
+        raise ValueError("invalid peak_rss_mb")
+    result.ok = result.ok and result.guard_ok and not result.errors
+    return result
+
+
+def pool_status(db, mode, backend, worker_stale_seconds=90):
+    now = time.time()
+    jobs = dict.fromkeys(STATUSES, 0)
+    with db.transaction(write=False) as conn:
+        workers = [dict(r) for r in conn.execute("SELECT * FROM verifier_workers ORDER BY worker_id")]
+        jobs.update(conn.execute("SELECT status, count(*) FROM verification_jobs GROUP BY status"))
+    for worker in workers:
+        worker["capabilities"] = json.loads(worker["capabilities"])
+        online = now - worker["last_heartbeat_at"] <= worker_stale_seconds
+        worker["status"] = "ONLINE" if online else "STALE"
+    return dict(verifier_mode=mode, backend=backend, jobs=jobs, workers=workers,
+                online_workers=sum(w["status"] == "ONLINE" for w in workers))
+
+
+class RemoteVerifier(VerificationChecks):
+    mode = "remote"
+
+    def __init__(self, db: ProofMeshDB, backend="lean", *, l1_timeout=None, l2_timeout=None, job_lease_ttl=60,
+                 worker_stale_seconds=90, l2_enabled=False):
+        if backend not in ("lean", "mock"):
+            raise ValueError("backend must be lean or mock")
+        for value in (job_lease_ttl, worker_stale_seconds):
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise ValueError("worker and lease timeouts must be positive")
+        self.db = db
+        self.backend = backend
+        self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
+        self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
+        self.job_lease_ttl = job_lease_ttl
+        self.worker_stale_seconds = worker_stale_seconds
+        self.l2_image = "remote" if l2_enabled else None
+        self._cond = db.verification_changed
+        self._closed = False
+
+    def close(self):
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
+
+    def pool_status(self, db=None):
+        return pool_status(db or self.db, self.mode, self.backend, self.worker_stale_seconds)
+
+    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
+        kind = "L2" if l2 else ("AXIOMS" if audit_target else "L1")
+        backend = "docker" if l2 else self.backend
+        allowed_imports = sorted(allowed_imports or ())
+        source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
+                                              l2, target_module if l2 else audit_target)
+        if errors:
+            return VerifyResult(False, guard.ok, errors, " ".join(" ".join(errors).split())[:300], "",
+                                0, None, backend, False, "\n".join(errors)[:4096])
+        if l2 and not self.l2_image:
+            return VerifyResult.failure(backend, "remote L2 is disabled")
+        deadline = time.monotonic() + (self.l2_timeout if l2 else self.l1_timeout)
+        job_id = uuid.uuid4().hex
+        with self._cond:
+            if self._closed:
+                return VerifyResult.failure(backend, "remote verifier closed")
+            with self.db.transaction() as conn:
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,
+                    allow_sorry,target_module,allowed_imports,audit_target,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                    (job_id, kind, self.backend, source, signature, allow_sorry, target_module,
+                     json.dumps(allowed_imports), audit_target, time.time()))
+            self._cond.notify_all()
+            while True:
+                with self.db.transaction() as conn:
+                    job = conn.execute("SELECT status,result_json,lease_expires_at FROM verification_jobs WHERE job_id=?",
+                                       (job_id,)).fetchone()
+                    if job["status"] in ("DONE", "FAILED", "EXPIRED"):
+                        return VerifyResult(**json.loads(job["result_json"]))
+                    remaining = deadline - time.monotonic()
+                    if self._closed or remaining <= 0:
+                        msg = ("remote verifier closed" if self._closed else
+                               "remote verification timed out (no verifier completed job in time)")
+                        result = VerifyResult.failure(backend, msg)
+                        conn.execute("""UPDATE verification_jobs SET status='EXPIRED', completed_at=?, result_json=?
+                                        WHERE job_id=?""", (time.time(), json.dumps(asdict(result)), job_id))
+                        self._cond.notify_all()
+                        return result
+                if job["lease_expires_at"] is not None:
+                    remaining = min(remaining, job["lease_expires_at"] - time.time())
+                if remaining > 0:
+                    self._cond.wait(remaining)
+                else:
+                    self.db.reclaim_expired_verification_jobs()
+
+    def record_heartbeat(self, worker_id, *, member_id=None, backend, max_concurrency=1, active_jobs=0,
+                         capabilities=None):
+        worker_identity(worker_id, backend)
+        if (type(max_concurrency) is not int or type(active_jobs) is not int
+                or not 1 <= max_concurrency < 2**63 or not 0 <= active_jobs <= max_concurrency
+                or (capabilities is not None and not isinstance(capabilities, dict))):
+            raise ValueError("invalid worker capacity or capabilities")
+        with self.db.transaction() as conn:
+            now = time.time()
+            updated = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,max_concurrency,
+                active_jobs,capabilities,last_heartbeat_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(worker_id)
+                DO UPDATE SET backend=excluded.backend,max_concurrency=excluded.max_concurrency,
+                active_jobs=excluded.active_jobs,capabilities=excluded.capabilities,
+                last_heartbeat_at=excluded.last_heartbeat_at WHERE member_id IS excluded.member_id""",
+                (worker_id, member_id, backend, max_concurrency, active_jobs, json.dumps(capabilities or {}), now))
+            if not updated.rowcount:
+                raise ValueError("worker_id registered to another member")
+        return dict(ok=True, worker_id=worker_id, server_time=now)
+
+    def claim_job(self, worker_id, *, member_id=None, backend, kinds=("L1", "AXIOMS"), wait_seconds=0):
+        worker_identity(worker_id, backend)
+        if not isinstance(kinds, (list, tuple)) or not kinds or any(k not in KINDS for k in kinds):
+            raise ValueError("invalid job kinds")
+        if type(wait_seconds) not in (float, int) or not 0 <= wait_seconds <= 30:
+            raise ValueError("wait_seconds must be between 0 and 30")
+        deadline = time.monotonic() + wait_seconds
+        slots = ",".join("?" for _ in kinds)
+        with self._cond:
+            with self.db.transaction() as conn:
+                touched = conn.execute("""INSERT INTO verifier_workers(worker_id,member_id,backend,last_heartbeat_at)
+                    VALUES(?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET last_heartbeat_at=excluded.last_heartbeat_at,
+                    backend=excluded.backend WHERE member_id IS excluded.member_id""",
+                    (worker_id, member_id, backend, time.time()))
+                if not touched.rowcount:
+                    raise ValueError("worker_id registered to another member")
+            while not self._closed:
+                self.db.reclaim_expired_verification_jobs()
+                with self.db.transaction() as conn:
+                    now = time.time()
+                    job = conn.execute(f"""UPDATE verification_jobs SET status='CLAIMED',worker_id=?,worker_member_id=?,
+                        started_at=?,lease_expires_at=?,attempts=attempts+1,lease_epoch=lease_epoch+1 WHERE job_id=(
+                        SELECT job_id FROM verification_jobs WHERE status='QUEUED' AND backend=? AND kind IN ({slots})
+                        ORDER BY created_at,rowid LIMIT 1) RETURNING *""",
+                        (worker_id, member_id, now, now + self.job_lease_ttl, backend, *kinds)).fetchone()
+                    if job:
+                        claimed = dict(job)
+                        claimed.update(allowed_imports=json.loads(job["allowed_imports"]),
+                                       allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl)
+                        self._cond.notify_all()
+                        return {"job": claimed}
+                    expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
+                                             WHERE status='CLAIMED'""").fetchone()[0]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if expiry is not None:
+                    remaining = min(remaining, expiry - time.time())
+                self._cond.wait(max(0, remaining))
+        return {"job": None}
+
+    @staticmethod
+    def _active_job(conn, job_id, worker_id, lease_epoch, member_id, now):
+        if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
+            raise ValueError("invalid lease epoch or worker_id")
+        job = conn.execute("""SELECT status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend
+                              FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
+        if job is None:
+            raise KeyError(job_id)
+        if (job["status"] != "CLAIMED" or job["lease_expires_at"] <= now or job["lease_epoch"] != lease_epoch
+                or job["worker_id"] != worker_id or job["worker_member_id"] != member_id):
+            raise LeaseConflict("active job lease required")
+        return job
+
+    def heartbeat_job(self, job_id, worker_id, lease_epoch, *, member_id=None):
+        with self.db.transaction() as conn:
+            now = time.time()
+            self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now)
+            expiry = now + self.job_lease_ttl
+            conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?", (expiry, job_id))
+        return dict(ok=True, lease_expires_at=expiry)
+
+    def complete_job(self, job_id, worker_id, lease_epoch, result_payload, *, member_id=None):
+        result = validated_result(result_payload)
+        with self._cond, self.db.transaction() as conn:
+            now = time.time()
+            job = self._active_job(conn, job_id, worker_id, lease_epoch, member_id, now)
+            backend = "docker" if job["kind"] == "L2" else job["backend"]
+            if result.backend != backend or (result.ok and backend != "mock" and not result.compiler_checked):
+                raise ValueError("result does not match requested compiler")
+            conn.execute("""UPDATE verification_jobs SET status='DONE',completed_at=?,result_json=? WHERE job_id=?""",
+                         (now, json.dumps(asdict(result)), job_id))
+            conn.execute("""UPDATE verifier_workers SET jobs_completed=jobs_completed+?,jobs_failed=jobs_failed+?,
+                         total_compile_ms=total_compile_ms+?,last_heartbeat_at=? WHERE worker_id=?""",
+                         (int(result.ok), int(not result.ok), result.duration_ms, now, worker_id))
+            self._cond.notify_all()
+        return {"ok": True}

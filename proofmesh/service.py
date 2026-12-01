@@ -18,6 +18,7 @@ from .attribution import canonical_member, infer_model_family, normalize_harness
 from .db import FAILURE_CLASSES, ProofMeshDB, sqlite_count, start_session
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
+from .verifier_pool import pool_status
 from .verifier import Verifier
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
@@ -645,6 +646,11 @@ class ProofMeshService:
                 conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id=?", (*changes.values(), task_id))
             return task_metadata(required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
                                  co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id))
+
+    def get_cluster_verifiers(self):
+        if getattr(self.verifier, "mode", "local") == "remote":
+            return self.verifier.pool_status()
+        return pool_status(self.db, "local", self.verifier.backend)
 
     def list_tasks(self):
         with self.db.transaction(write=False) as conn:

@@ -85,7 +85,7 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 
 用自己的 `agent_id` 和实际模型信息调用 `claim_next_node` 即可跨任务开工。例如传入 `required_tags=["mathlib"]` 只接带该标签的题。返回 `dispatched=true` 时，使用响应中的 `task_id`、`node_id` 和冻结模板继续证明。返回 `dispatched=false` 表示当前没有匹配的开放节点。
 
-用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Prover 有 9 个 MCP 工具；Planner 和 Admin 各有 19 个，包括 `get_dispatch_queue`。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
+用控制台、`GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队情况。Prover 有 9 个 MCP 工具；Planner 和 Admin 各有 20 个，包括 `get_dispatch_queue`。任务的 `owner_planner` 可通过 `update_task_policy` 指定 `co_planners` 共同指导和调度；跨任务转移负责人可由 Admin 处理。
 
 ## 参与者自我保护
 
@@ -123,3 +123,10 @@ claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
 向规划者领取自己的 prover 令牌，存入客户端的 `PROOFMESH_TOKEN`。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
 
 节点进入 NEEDS_REPLAN 时，将节点 ID 和失败依据交给规划者。规划者在同一 MCP 端点使用 `replan_node` 重拆旧分支或直接提交完整证明。重新查看开放节点后再认领。网关使用 `proofmesh-import-gap` 导入题目，L2 可启用 toolkit 的 `check_guards.py`。成员只需连接团队 MCP。
+
+
+## 接入远程验证池
+
+Host 使用 `--verifier-mode remote` 时，多位 Planner 和 Prover 继续使用同一个 MCP 地址。提交后，Host 等待较高配 Linux 节点返回编译结果。成员可通过看板或 `proofmesh verifiers --url "$BASE"` 查看节点在线状态、占用槽位和排队数。Planner 和 Admin 可直接调用 `get_cluster_verifiers`。
+
+提供验证算力的成员从房主取得 HTTPS 基址和独立的 verifier 令牌，把令牌放入私有环境变量 `PROOFMESH_TOKEN`。准备好团队固定版本的 Lean 项目后运行 `proofmesh verifier-worker --url "$BASE" --worker-id v1 --backend lean`，将 v1 换成本节点 ID。节点通过出站连接领取与后端匹配的作业。详细配置见[独立验证节点](ROLE_GUIDES.md#独立验证节点)。

@@ -18,11 +18,12 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, build_opener
 
-from . import import_gap, server
+from . import import_gap, server, worker
 from .db import ProofMeshDB
 from .service import ProofMeshService, member_identifier
 from .smoke import run_smoke
 from .verifier import Verifier
+from .verifier_pool import pool_status
 
 
 def print_json(value):
@@ -106,7 +107,8 @@ def atomic_write(path, content, *, replace=True):
 
 def init_tokens(args):
     members = {}
-    for role, names in (("planner", args.planner), ("prover", args.provers), ("admin", args.admins)):
+    for role, names in (("planner", args.planner), ("prover", args.provers), ("admin", args.admins),
+                        ("verifier", args.verifiers)):
         if names is None:
             continue
         for name in names.split(","):
@@ -133,7 +135,7 @@ def read_payload(args, resource=""):
     if args.url:
         if urlsplit(args.url).scheme not in {"http", "https"}:
             raise ValueError("expected an HTTP(S) server URL")
-        paths = {"leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
+        paths = {"verifiers": "/api/verifiers", "leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
         url = args.url.rstrip("/") + paths.get(resource, "/api/tasks")
         if task is not None:
             url += "/" + quote(task, safe="")
@@ -145,6 +147,12 @@ def read_payload(args, resource=""):
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
     with closing(ProofMeshDB(args.db)) as db:
+        if resource == "verifiers":
+            with db.transaction(write=False) as conn:
+                host = conn.execute("SELECT mode,backend,worker_stale_seconds FROM verifier_host").fetchone()
+            if host:
+                return pool_status(db, *host)
+            return ProofMeshService(db).get_cluster_verifiers()
         if resource == "dispatch-queue":
             with db.transaction(write=False) as conn:
                 backends = [row[0] for row in conn.execute(
@@ -251,6 +259,18 @@ def dispatch_queue(args):
         print("No claimable open nodes")
 
 
+def verifiers(args):
+    data = read_payload(args, "verifiers")
+    if args.json:
+        print_json(data)
+        return
+    print(f"Verifier pool ({data['verifier_mode']}, {data['backend']}), online: {data['online_workers']}")
+    print("  ".join(f"{name}={count}" for name, count in data["jobs"].items()))
+    for w in data["workers"]:
+        print(w["worker_id"], w["status"], w["backend"], f"{w['active_jobs']}/{w['max_concurrency']} slots",
+              f"completed={w['jobs_completed']}", f"failed={w['jobs_failed']}", sep="  ")
+
+
 def smoke_test(args):
     start = time.monotonic()
     try:
@@ -264,12 +284,15 @@ def smoke_test(args):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "verifier-worker":
+        return worker.main(argv[1:])
     if argv and argv[0] == "serve":
         return server.main(argv[1:])
     if argv and argv[0] == "import-gap":
         return import_gap.main(argv[1:])
     parser = argparse.ArgumentParser(prog="proofmesh", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("verifier-worker", help="run an outbound verifier worker")
     commands.add_parser("serve", help="start the HTTP and MCP server")
     commands.add_parser("import-gap", help="import a Goldbach lease")
     p = commands.add_parser("doctor", help="inspect the verifier environment")
@@ -282,14 +305,16 @@ def main(argv=None):
     p.add_argument("--planner", required=True)
     p.add_argument("--provers")
     p.add_argument("--admins")
+    p.add_argument("--verifiers")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
     for command, handler in (("status", status), ("export-merged", export_merged),
-                             ("credits", credits), ("leaderboard", leaderboard), ("dispatch-queue", dispatch_queue)):
+                             ("credits", credits), ("leaderboard", leaderboard), ("verifiers", verifiers),
+                             ("dispatch-queue", dispatch_queue)):
         p = commands.add_parser(command)
-        if command not in ("leaderboard", "dispatch-queue"):
+        if command not in ("leaderboard", "dispatch-queue", "verifiers"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
