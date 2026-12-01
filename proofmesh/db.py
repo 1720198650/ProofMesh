@@ -26,7 +26,9 @@ CREATE TABLE IF NOT EXISTS nodes (
     claimed_by TEXT, model_family TEXT, harness TEXT, lease_expires_at REAL,
     lease_epoch INTEGER NOT NULL DEFAULT 0, verified_body TEXT, glue_proof TEXT,
     draft_checkpoint TEXT, contributor TEXT, first_false_family TEXT, first_false_version INTEGER,
-    verified_helpers TEXT NOT NULL DEFAULT '', glue_helpers TEXT NOT NULL DEFAULT ''
+    verified_helpers TEXT NOT NULL DEFAULT '', glue_helpers TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT 'unknown', harness_version TEXT NOT NULL DEFAULT 'unknown',
+    session_deadline_at REAL, max_verify_attempts INTEGER, verify_attempts_used INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
 CREATE TABLE IF NOT EXISTS negative_cache (
@@ -61,9 +63,21 @@ class ProofMeshDB:
                 conn.execute("ALTER TABLE tasks ADD COLUMN allowed_imports TEXT NOT NULL DEFAULT '[]'")
                 conn.execute("UPDATE tasks SET allowed_imports=imports")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
-            for name in ("verified_helpers", "glue_helpers"):
+            for name, definition in (
+                ("verified_helpers", "TEXT NOT NULL DEFAULT ''"), ("glue_helpers", "TEXT NOT NULL DEFAULT ''"),
+                ("model_id", "TEXT NOT NULL DEFAULT 'unknown'"), ("harness_version", "TEXT NOT NULL DEFAULT 'unknown'"),
+                ("session_deadline_at", "REAL"), ("max_verify_attempts", "INTEGER"),
+                ("verify_attempts_used", "INTEGER NOT NULL DEFAULT 0"),
+            ):
                 if name not in columns:
-                    conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+                    conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {definition}")
+            # All ways out of LEASED, including pruning descendants, end the session.
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS clear_participant_budget
+                            AFTER UPDATE OF status ON nodes WHEN NEW.status != 'LEASED'
+                            AND (NEW.session_deadline_at IS NOT NULL OR NEW.max_verify_attempts IS NOT NULL
+                                 OR NEW.verify_attempts_used != 0)
+                            BEGIN UPDATE nodes SET session_deadline_at=NULL, max_verify_attempts=NULL,
+                                  verify_attempts_used=0 WHERE node_id=NEW.node_id; END""")
 
     @contextmanager
     def transaction(self, *, write=True):

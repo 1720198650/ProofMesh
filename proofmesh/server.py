@@ -76,6 +76,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, service.get_task_overview(parts[2]))
                 if len(parts) == 4 and parts[3] == "merged":
                     return self.reply(200, service.get_merged_proof(parts[2]))
+                if len(parts) == 4 and parts[3] == "credits":
+                    return self.reply(200, service.get_task_credits(parts[2]))
         except KeyError:
             pass
         self.reply(404, {"error": "not found"})

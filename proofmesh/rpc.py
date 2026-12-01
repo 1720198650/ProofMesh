@@ -38,11 +38,13 @@ def tool_definition(name):
             schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key == "release":
             schema = {"type": "boolean"}
+        elif key in ("available_minutes", "max_verify_attempts"):
+            schema = {"type": "integer", "minimum": 1, "maximum": 1440 if key == "available_minutes" else 100}
         elif key == "failure_class":
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:
             required.append(key)
-        else:
+        elif param.default is not None:
             schema["default"] = param.default
         fields[key] = schema
     return dict(name=name, description=DESCRIPTIONS[name], inputSchema=dict(

@@ -2,9 +2,41 @@
 
 **A logical agent cluster for collaborative Lean 4 theorem proving**
 
-ProofMesh 让不同时在线的 Claude Code、Cursor 和 Codex 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
 仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、七个 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+
+## Codex CLI 快速接入
+
+从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN`、任务 ID 和成员 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
+
+直接连接 Streamable HTTP：
+
+```sh
+codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN
+```
+
+需要本地时间和调用次数上限时，先安装 ProofMesh 命令行入口，再注册 stdio 代理：
+
+```sh
+codex mcp add proofmesh -- proofmesh-mcp-stdio --url "$PROOFMESH_URL" --max-minutes 20 --max-calls 15
+```
+
+私有 stdio 代理需在 Codex 配置 `[mcp_servers.proofmesh]` 下设置 `env_vars = ["PROOFMESH_TOKEN"]`，由环境转交令牌。运行 `codex mcp list` 检查注册结果。[Codex MCP 配置](https://developers.openai.com/codex/mcp/)
+
+把任务、成员和实际使用的规范模型 ID 分别填入 `TASK_ID`、`MEMBER_ID`、`MODEL_ID` 后运行：
+
+```sh
+codex exec --model "$MODEL_ID" "按 docs/MEMBER_ONBOARDING.md 的 Standard Prover System Prompt 处理任务 $TASK_ID。agent_id=$MEMBER_ID，harness=codex，model_id=$MODEL_ID。认领时设 available_minutes=20、max_verify_attempts=5。"
+```
+
+## Claude Code
+
+本机演示可执行 `claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp`。
+
+## Cursor
+
+在 `.cursor/mcp.json` 的 `mcpServers.proofmesh.url` 中填写团队 MCP 地址。私有服务的鉴权和 stdio 配置见[成员接入指南](docs/MEMBER_ONBOARDING.md#cursor)。
 
 ## 五分钟运行
 
@@ -22,11 +54,7 @@ python3 examples/run_demo.py
 python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
 ```
 
-打开 <http://127.0.0.1:8765/> 查看节点、剩余租期、失败记录与合并证明。客户端连接 `http://127.0.0.1:8765/mcp`。例如：
-
-```sh
-claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
-```
+打开 <http://127.0.0.1:8765/> 查看节点、剩余租期、失败记录与合并证明。客户端连接 `http://127.0.0.1:8765/mcp`。
 
 安装命令行入口后也可执行：
 
@@ -39,11 +67,13 @@ proofmesh-server --db demo.sqlite3 --seed-demo --verifier-backend mock
 
 私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
 
+任务贡献可通过 `GET /api/tasks/<id>/credits` 查看，包含模型、客户端、已验证叶子、已采纳拆分和可复制的 Markdown 署名。
+
 ## 掉线后保留了什么
 
 ```mermaid
 flowchart LR
-    A[Claude Code / Cursor / Codex] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    A[Codex / Claude Code / Cursor] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
     B <--> D[(SQLite WAL 黑板)]
     B --> V[L1 单节点检查]
     V -->|证明或已检查的拆分| D

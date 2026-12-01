@@ -2,8 +2,10 @@
 
 import argparse
 import json
+import math
 import os
 import sys
+import time
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -11,6 +13,9 @@ from .db import ProofMeshDB
 from .rpc import dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
+
+BUDGETED_TOOLS = ("claim_node", "verify_draft", "submit_proof", "submit_refinement")
+BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 
 
 def remote(url, token, message):
@@ -29,7 +34,15 @@ def main():
     mode.add_argument("--url")
     parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--max-minutes", type=float, default=os.getenv("PROOFMESH_MAX_MINUTES"))
+    parser.add_argument("--max-calls", type=int, default=os.getenv("PROOFMESH_MAX_CALLS"))
     args = parser.parse_args()
+    if args.max_minutes is not None and (not math.isfinite(args.max_minutes) or args.max_minutes < 0):
+        parser.error("--max-minutes must be finite and non-negative")
+    if args.max_calls is not None and args.max_calls < 0:
+        parser.error("--max-calls must be non-negative")
+    started = time.monotonic()
+    calls = 0
     db = ProofMeshDB(args.db) if args.db else None
     try:
         service = ProofMeshService(db, Verifier(args.verifier_backend)) if db else None
@@ -40,7 +53,17 @@ def main():
                 response = error(None, -32700, "Parse error")
             else:
                 try:
-                    response = dispatch(service, message) if service else remote(args.url, args.token, message)
+                    blocked = False
+                    if isinstance(message, dict) and message.get("method") == "tools/call":
+                        params = message.get("params")
+                        capped = ((args.max_calls is not None and calls >= args.max_calls)
+                                  or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
+                        calls += 1
+                        blocked = capped and isinstance(params, dict) and params.get("name") in BUDGETED_TOOLS
+                    if blocked:
+                        response = error(message["id"], -32010, BUDGET_MESSAGE) if "id" in message else None
+                    else:
+                        response = dispatch(service, message) if service else remote(args.url, args.token, message)
                 except (OSError, ValueError, URLError) as exc:
                     print(f"Proxy error: {exc}", file=sys.stderr)
                     response = (None if isinstance(message, dict) and "id" not in message
