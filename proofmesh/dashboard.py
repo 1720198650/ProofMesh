@@ -38,6 +38,7 @@ async function update(){
   for(const n of task.nodes){
    const row=element('article','');row.append(element('strong',n.node_id+' · '),
     element(n.status==='NEEDS_REPLAN'?'mark':'span',n.status),element('small',(n.parent_node_id||'根定理')+' → '+n.statement));
+   if(n.depends_on.length)row.append(element('small','依赖节点：'+n.depends_on.join(', ')));
    if(n.planner_guidance)row.append(element('pre','Planner 指导意见：'+n.planner_guidance));
    if(n.claimed_by)row.append(element('small',n.claimed_by+' · '+Math.max(0,Math.ceil(n.lease_expires_at-Date.now()/1000))+' s'));
    el('nodes').append(row);

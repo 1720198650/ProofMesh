@@ -55,7 +55,7 @@ Planner 可直接用 MCP 完成整个任务：
 `POST /mcp` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 和 `tools/call`，使用无状态 JSON 响应。通知返回 HTTP 202 空正文。配置 `PROOFMESH_TOKEN` 或 `--token` 后，所有 API 和 MCP 数据请求都需要 Bearer 凭据。外部反向代理可用 `PROOFMESH_ORIGIN=https://团队域名` 声明允许的浏览器来源。单令牌模式授予 planner 权限，多成员模式见下文。
 
 - `GET /api/health` 返回后端和健康状态。`GET /api/tasks` 返回任务摘要。
-- `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports` 及成对出现的 `child_specs, glue_proof`。
+- `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports, shared_prelude` 及成对出现的 `child_specs, glue_proof`。
 - `GET /api/tasks/<id>` 返回节点、租约及失败记录。`GET /api/tasks/<id>/merged` 返回 `status, backend, merged_source, merge_error`。
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
@@ -65,11 +65,13 @@ Planner 可直接用 MCP 完成整个任务：
 
 ## 验证与合并
 
-**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，限时 120 秒。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
+**L1 单节点。** 统一规范化局部 simp 属性，执行 `guard.check_lean_source`，检查冻结声明，再运行选定后端。mock 只模拟静态规则和显式失败 tactic，不提供 Lean 编译证据。lean 通过 `lake env lean -DmaxHeartbeats=400000 -DautoImplicit=false` 在指定的 `PROOFMESH_LEAN_PROJECT` 下编译，启用两个 Lake artifact cache 环境变量，默认限时 180 秒（`PROOFMESH_L1_TIMEOUT` 或服务参数 `--l1-timeout`）。真实任务须在隔离的私有 worker 中运行 L1。草稿可有占位，提交必须通过严格检查。
 
-**合并。** 所有导入去重排序后放在绝对顶部。按依赖先后为叶子证明和中间胶水生成 `section / namespace ProofMesh.Node_<id> / theorem goal / end`。每个胶水证明通过有类型的局部 `have` 绑定已完成的子定理，根定理使用冻结的完整模块名。整文件再次过 guard。返回的 `MERGED` 表示拼装与静态检查完成。静态检查统计直接社区导入，平台的传递闭包仍由官方环境检查。
+**共享声明与依赖。** 建题时，服务将 `shared_prelude` 放入 `ProofMesh.Shared` 命名空间，通过与任务相同的验证后端检查后入库。每次隔离验证和最终拼装都在导入后使用同一段声明。子题的 `depends_on` 按声明顺序去重，并继承依赖节点的导入。L1 先引入依赖假设，再引入子题假设。服务在写事务中复核依赖图，拒绝环和仍有外部引用的剪枝。
 
-**L2 整文件。** 设置 `PROOFMESH_L2_IMAGE` 指向本机预装的固定镜像，镜像 WORKDIR 需包含项目和只读缓存，并提供 `lake`、`lean`、`timeout`。最后一个证明提交后自动执行 Docker 预检。管理员可调用 `service.run_preflight(task_id)` 重跑。仅挂载合并文件，禁网，根文件系统只读，限制进程数、CPU 和内存，单文件 256 MiB，容器内编译限时 900 秒。容器启动失败与编译失败都会记录并保留合并文件。未配置镜像时止于 `MERGED`。
+**合并。** 所有导入去重排序后放在绝对顶部。按依赖先后为叶子证明和中间胶水生成 `section / namespace ProofMesh.Node_<id> / theorem goal / end`。每个节点通过有类型的局部 `have` 依次绑定已完成的依赖定理和子定理，根定理使用冻结的完整模块名。整文件再次过 guard。返回的 `MERGED` 表示拼装与静态检查完成。静态检查统计直接社区导入，平台的传递闭包仍由官方环境检查。
+
+**L2 整文件。** 设置 `PROOFMESH_L2_IMAGE` 指向本机预装的固定镜像，镜像 WORKDIR 需包含项目和只读缓存，并提供 `lake`、`lean`、`timeout`。最后一个证明提交后自动执行 Docker 预检。管理员可调用 `service.run_preflight(task_id)` 重跑。仅挂载合并文件，禁网，根文件系统只读，限制进程数、CPU 和内存，单文件 256 MiB，默认总限时 930 秒，其中容器内编译限时 900 秒。可用 `PROOFMESH_L2_TIMEOUT` 或 `--l2-timeout` 调整总限时（正整数秒）。容器启动失败与编译失败都会记录并保留合并文件。未配置镜像时止于 `MERGED`。
 
 **L3 官方核验。** 管理员在持有正式租约的隔离网关复核原题、依赖闭包、工具链和资源限制，通过原版 `tools/goldbach.py submit` 完成官方流程。ProofMesh 演示不连接平台提交接口。
 

@@ -16,7 +16,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
-    merged_source TEXT, merge_error TEXT, allowed_imports TEXT NOT NULL DEFAULT '[]'
+    merged_source TEXT, merge_error TEXT, allowed_imports TEXT NOT NULL DEFAULT '[]',
+    shared_prelude TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS nodes (
     node_id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks, parent_node_id TEXT REFERENCES nodes,
@@ -29,7 +30,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     verified_helpers TEXT NOT NULL DEFAULT '', glue_helpers TEXT NOT NULL DEFAULT '',
     model_id TEXT NOT NULL DEFAULT 'unknown', harness_version TEXT NOT NULL DEFAULT 'unknown',
     session_deadline_at REAL, max_verify_attempts INTEGER, verify_attempts_used INTEGER NOT NULL DEFAULT 0,
-    token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT ''
+    token_budget INTEGER, planner_guidance TEXT NOT NULL DEFAULT '', depends_on TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
 CREATE TABLE IF NOT EXISTS negative_cache (
@@ -60,14 +61,17 @@ class ProofMeshDB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
         with self.transaction() as conn:
-            if "allowed_imports" not in {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}:
+            task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+            if "shared_prelude" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN shared_prelude TEXT NOT NULL DEFAULT ''")
+            if "allowed_imports" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN allowed_imports TEXT NOT NULL DEFAULT '[]'")
                 conn.execute("UPDATE tasks SET allowed_imports=imports")
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)")}
             for name, definition in (
                 ("verified_helpers", "TEXT NOT NULL DEFAULT ''"), ("glue_helpers", "TEXT NOT NULL DEFAULT ''"),
                 ("model_id", "TEXT NOT NULL DEFAULT 'unknown'"), ("harness_version", "TEXT NOT NULL DEFAULT 'unknown'"),
-                ("session_deadline_at", "REAL"), ("max_verify_attempts", "INTEGER"),
+                ("depends_on", "TEXT NOT NULL DEFAULT '[]'"), ("session_deadline_at", "REAL"), ("max_verify_attempts", "INTEGER"),
                 ("verify_attempts_used", "INTEGER NOT NULL DEFAULT 0"),
                 ("token_budget", "INTEGER"), ("planner_guidance", "TEXT NOT NULL DEFAULT ''"),
             ):

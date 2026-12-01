@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 from textwrap import indent
 
 from .guard import check_lean_source, normalize_sublemma_hygiene, signature_present, visible_source
@@ -25,21 +26,31 @@ def theorem_signature(name, statement, children=()):
     return f"theorem {name}{binders} : {target}"
 
 
-def obligation(name, statement, imports, body, children=(), helpers="", *, node_id=None):
-    """Each child must independently denote a Prop before it enters the glue context."""
+def shared_header(imports, shared_prelude):
     source = import_header(imports)
+    if shared_prelude:
+        source += f"section\nnamespace ProofMesh.Shared\n{shared_prelude}\nend ProofMesh.Shared\nend\n"
+    return source
+
+
+def obligation(name, statement, imports, body, children=(), helpers="", *, node_id=None, deps=(), shared_prelude=""):
+    """Check each closed proposition before introducing any local hypotheses."""
+    hypotheses = [*deps, *children]
+    if len({h["node_id"] for h in hypotheses}) != len(hypotheses):
+        raise ValueError("duplicate dependency or child hypothesis name")
+    source = shared_header(imports, shared_prelude)
     source += "section\n"
     namespace = f"ProofMesh.Node_{node_id}" if node_id is not None else None
     if namespace:
         source += f"namespace {namespace}\n"
-    for child in children:
+    for child in hypotheses:
         source += f"example : Prop := {proposition_term(child['statement'])}\n"
-    signature = theorem_signature(name, statement, children)
+    signature = theorem_signature(name, statement, hypotheses)
     if helpers.strip():
         if visible_source(helpers) is None:
             raise ValueError("unbalanced comment in helpers")
         # Elaborate the type before helper names or local instances enter scope.
-        domains = [proposition_term(c["statement"]) for c in children]
+        domains = [proposition_term(c["statement"]) for c in hypotheses]
         contract = " → ".join([*domains, proposition_term(statement)])
         source += f"private abbrev proofMeshFrozenType : Prop := {contract}\n"
         source += "section ProofMeshHelpers\n" + normalize_sublemma_hygiene(helpers) + "\n"
@@ -61,6 +72,29 @@ class MergeResult:
     errors: list[str]
 
 
+def proof_order(nodes):
+    """A proof needs the goals of its children and its explicit dependencies."""
+    prerequisites = {n["node_id"]: list(n.get("depends_on", ())) for n in nodes}
+    if len(prerequisites) != len(nodes):
+        raise ValueError("duplicate node identifier")
+    for node in nodes:
+        parent = node["parent_node_id"]
+        if parent is not None:
+            if parent not in prerequisites:
+                raise ValueError(f"missing parent {parent}")
+            prerequisites[parent].append(node["node_id"])
+    for key, required in prerequisites.items():
+        for dep in required:
+            if dep not in prerequisites:
+                raise ValueError(f"{key}: unknown dependency {dep}")
+        if len(required) != len(set(required)):
+            raise ValueError(f"{key}: duplicate dependency or child hypothesis name")
+    try:
+        return tuple(TopologicalSorter(prerequisites).static_order())
+    except CycleError as exc:
+        raise ValueError("dependency cycle: " + " -> ".join(exc.args[1])) from exc
+
+
 def merge_task(task, nodes, *, allowed_imports=None):
     nodes = [node for node in nodes if node["status"] != "PRUNED"]
     children = defaultdict(list)
@@ -71,34 +105,31 @@ def merge_task(task, nodes, *, allowed_imports=None):
         return MergeResult(False, "", ["expected a single root"])
     if roots[0]["statement"] != task["frozen_statement"]:
         return MergeResult(False, "", ["root proposition differs from the frozen task statement"])
-    output = [import_header(m for n in nodes for m in n["imports"])]
-    stack = [(roots[0], False)]
-    visited = set()
-    while stack:
-        node, emit = stack.pop()
-        key = node["node_id"]
-        deps = children[key]
-        if not emit:
-            if key in visited:
-                return MergeResult(False, "", ["cycle or repeated node"])
-            visited.add(key)
-            stack.append((node, True))
-            stack.extend((child, False) for child in reversed(deps))
-            continue
-        if deps and node["status"] == "DECOMPOSED" and node["glue_proof"]:
-            lines = ["by"]
-            for child in deps:
-                alias = child["node_id"]
-                decl = f"have {alias} : {proposition_term(child['statement'])} := ProofMesh.Node_{alias}.goal"
-                lines.append(indent(decl, "  "))
-            lines.append("  exact\n" + indent(node["glue_proof"], "    "))
-            body = "\n".join(lines)
+    output = [shared_header((m for n in nodes for m in n["imports"]), task.get("shared_prelude", ""))]
+    by_id = {node["node_id"]: node for node in nodes}
+    try:
+        order = proof_order(nodes)
+    except ValueError as exc:
+        return MergeResult(False, "", [str(exc)])
+    for key in order:
+        node = by_id[key]
+        if children[key] and node["status"] == "DECOMPOSED" and node["glue_proof"]:
+            body = node["glue_proof"]
             helpers = node.get("glue_helpers", "")
-        elif not deps and node["status"] == "VERIFIED" and node["verified_body"]:
+        elif not children[key] and node["status"] == "VERIFIED" and node["verified_body"]:
             body = node["verified_body"]
             helpers = node.get("verified_helpers", "")
         else:
             return MergeResult(False, "", [f"{key} is incomplete"])
+        hypotheses = [by_id[dep] for dep in node.get("depends_on", ())] + children[key]
+        if hypotheses:
+            lines = ["by"]
+            for hypothesis in hypotheses:
+                alias = hypothesis["node_id"]
+                decl = f"have {alias} : {proposition_term(hypothesis['statement'])} := ProofMesh.Node_{alias}.goal"
+                lines.append(indent(decl, "  "))
+            lines.append("  exact\n" + indent(body, "    "))
+            body = "\n".join(lines)
         root = node["parent_node_id"] is None
         name = task["module_name"] if root else "goal"
         try:
@@ -109,8 +140,6 @@ def merge_task(task, nodes, *, allowed_imports=None):
         if not signature_present(theorem, signature):
             return MergeResult(False, "", [f"{key}: expected exactly one frozen theorem signature"])
         output.append(theorem)
-    if len(visited) != len(nodes):
-        return MergeResult(False, "", ["unreachable nodes"])
     source = "\n".join(part for part in output if part)
     if allowed_imports is None:
         permitted = task.get("allowed_imports", task.get("imports", ()))

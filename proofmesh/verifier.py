@@ -32,7 +32,7 @@ class VerifyResult:
     diagnostic: str = ""
 
 
-def build_l2_command(source_path, image):
+def build_l2_command(source_path, image, timeout=900):
     """The image contains the pinned Lake project and caches at its WORKDIR."""
     return [
         "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
@@ -42,7 +42,7 @@ def build_l2_command(source_path, image):
         "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
         "--env", "LAKE_ARTIFACT_CACHE=true", "--env", "LAKE_RESTORE_ARTIFACTS=true",
         "--mount", f"type=bind,src={Path(source_path).resolve()},dst=/proof.lean,readonly",
-        image, "timeout", "--kill-after=10", "900", "lake", "env", "lean", "--threads=6",
+        image, "timeout", "--kill-after=10", str(timeout), "lake", "env", "lean", "--threads=6",
         *LEAN_OPTIONS, "/proof.lean",
     ]
 
@@ -81,8 +81,22 @@ def run_compiler(cmd, *, output, cwd, timeout, local):
             time.sleep(0.02)
 
 
+def configured_timeout(value, name, fallback):
+    if value is None:
+        try:
+            value = int(os.environ.get("PROOFMESH_" + name.upper(), fallback))
+        except ValueError as exc:
+            raise ValueError(f"{name} must be a positive integer") from exc
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
 class Verifier:
-    def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None):
+    def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
+                 l1_timeout=None, l2_timeout=None):
+        self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
+        self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         if max_concurrency is None:
             max_concurrency = int(os.getenv("PROOFMESH_MAX_CONCURRENT_CHECKS", "2"))
         if type(max_concurrency) is not int or max_concurrency < 1:
@@ -167,11 +181,12 @@ class Verifier:
             if l2:
                 # The container runs as an unprivileged user.
                 path.chmod(0o644)
-                cmd = build_l2_command(path, self.l2_image)
+                grace = min(30, self.l2_timeout // 10)
+                cmd = build_l2_command(path, self.l2_image, timeout=self.l2_timeout - grace)
             else:
                 cmd = ["lake", "env", "lean", *LEAN_OPTIONS, str(path)]
             code, peak = run_compiler(cmd, output=output, cwd=self.project_dir,
-                                      timeout=930 if l2 else 120, local=not l2)
+                                      timeout=self.l2_timeout if l2 else self.l1_timeout, local=not l2)
             output.seek(0)
             diagnostic = output.read(4 * 4096).decode(errors="replace")[:4096]
             if code:

@@ -158,7 +158,7 @@ def test_real_backend_and_l2_command(monkeypatch, tmp_path):
     (local, local_args), (docker, docker_args) = calls
     assert local[:3] == ["lake", "env", "lean"] and "-DmaxHeartbeats=400000" in local
     assert v.verify(sig + " := by trivial", sig).peak_rss_mb == 128.5
-    assert local_args["timeout"] == 120 and docker_args["timeout"] >= 900
+    assert local_args["timeout"] == 180 and docker_args["timeout"] >= 900
     command = " ".join(docker)
     for option in ("--network none", "--read-only", "--pids-limit 128", "--cpus 6",
                    "--memory 12g --memory-swap 12g", "--ulimit fsize=268435456:268435456",

@@ -40,9 +40,11 @@ def main(argv=None):
     payload = load_goldbach_lease(args.lease)
     if args.skeleton:
         skeleton = json.loads(Path(args.skeleton).read_text(encoding="utf-8"))
-        payload["child_specs"] = [{key: child[key] for key in ("node_id", "statement", "imports") if key in child}
-                                  for child in skeleton["child_specs"]]
-        payload.update(glue_proof=skeleton["glue_proof"], helpers=skeleton.get("glue_helpers", ""))
+        payload["shared_prelude"] = skeleton.get("shared_prelude", "")
+        if "child_specs" in skeleton:
+            payload["child_specs"] = [{key: child[key] for key in ("node_id", "statement", "imports", "depends_on")
+                                       if key in child} for child in skeleton["child_specs"]]
+        payload.update(glue_proof=skeleton.get("glue_proof"), helpers=skeleton.get("glue_helpers", ""))
     if args.db:
         with closing(ProofMeshDB(args.db)) as db:
             ProofMeshService(db, Verifier(args.verifier_backend)).create_task(**payload)

@@ -19,7 +19,7 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
-    "get_task_overview": "Inspect the proof tree, leases, authoritative guidance and current failure history.",
+    "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
     "replan_node": "Replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
     "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
@@ -32,7 +32,8 @@ VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 CHILD_SCHEMA = {
     "type": "object", "required": ["node_id", "statement"], "additionalProperties": False,
     "properties": {"node_id": {"type": "string"}, "statement": {"type": "string"},
-                   "imports": {"type": "array", "items": {"type": "string"}}},
+                   "imports": {"type": "array", "items": {"type": "string"}},
+                   "depends_on": {"type": "array", "items": {"type": "string"}}},
 }
 
 
@@ -48,6 +49,8 @@ def tool_definition(name):
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
         elif key in ("imports", "allowed_imports"):
             schema = {"type": "array", "items": {"type": "string"}}
+        elif key == "shared_prelude":
+            schema["description"] = "Task-wide Lean declarations in the ProofMesh.Shared namespace."
         elif key == "helpers":
             schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key == "release":

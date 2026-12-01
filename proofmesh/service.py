@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -13,8 +14,8 @@ from dataclasses import asdict
 
 from .attribution import infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
 from .db import FAILURE_CLASSES, ProofMeshDB
-from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene
-from .merger import import_header, merge_task, obligation, theorem_signature
+from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
+from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .verifier import Verifier
 
 IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
@@ -124,7 +125,11 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
     for spec in specs:
         if not isinstance(spec, dict) or not isinstance(spec.get("imports", []), list):
             raise ValueError("invalid child spec")
+        dep_ids = spec.get("depends_on", [])
+        if not isinstance(dep_ids, list):
+            raise ValueError("depends_on must be a list of node identifiers")
         children.append(dict(
+            depends_on=list(dict.fromkeys(identifier(dep) for dep in dep_ids)),
             node_id=identifier(spec.get("node_id")),
             statement=proposition(spec.get("statement"), allowed_imports),
             imports=modules(imports + spec.get("imports", []), target, allowed_imports),
@@ -134,10 +139,58 @@ def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1,
     return children
 
 
-def add_children(conn, task_id, parent, children):
+def active_graph(conn, task_id):
+    return [{**row, "imports": json.loads(row["imports"]), "depends_on": json.loads(row["depends_on"])}
+            for row in conn.execute("""SELECT node_id,parent_node_id,imports,depends_on FROM nodes
+                                       WHERE task_id=? AND status!='PRUNED'""", (task_id,))]
+
+
+def prepare_children(active, parent, children):
+    if not children:
+        return []
+    available = {row["node_id"]: row for row in active}
+    prepared = []
     for child in children:
-        conn.execute("INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports) VALUES(?,?,?,?,?)",
-                     (child["node_id"], task_id, parent, child["statement"], json.dumps(child["imports"])))
+        key = child["node_id"]
+        if key in available:
+            raise sqlite3.IntegrityError(f"duplicate node identifier: {key}")
+        imports = set(child["imports"])
+        for dep in child["depends_on"]:
+            if dep == key:
+                raise ValueError(f"dependency cycle: {key} depends on itself")
+            if dep not in available:
+                raise ValueError(f"{key}: unknown or inactive depends_on: {dep}")
+            imports.update(available[dep]["imports"])
+        row = dict(child, parent_node_id=parent, imports=sorted(imports))
+        prepared.append(row)
+        available[key] = row
+    proof_order(list(available.values()))
+    return prepared
+
+
+def prune_descendants(conn, node):
+    descendants = """WITH RECURSIVE descendants(id) AS (
+        SELECT node_id FROM nodes WHERE parent_node_id=? AND status!='PRUNED' UNION ALL
+        SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.id WHERE n.status!='PRUNED'
+    ) """
+    referenced = conn.execute(descendants + """
+        SELECT DISTINCT dep.value FROM nodes n, json_each(n.depends_on) dep
+        WHERE n.task_id=? AND n.status!='PRUNED' AND n.node_id NOT IN descendants
+        AND dep.value IN descendants ORDER BY dep.value""", (node["node_id"], node["task_id"]))
+    blocked = [row[0] for row in referenced]
+    if blocked:
+        raise ValueError("cannot prune node(s) referenced by active depends_on: " + ", ".join(blocked))
+    conn.execute(descendants + """UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
+                                  WHERE node_id IN descendants""", (node["node_id"],))
+
+
+def add_children(conn, task_id, parent, children):
+    if children and prepare_children(active_graph(conn, task_id), parent, children) != children:
+        raise ValueError("dependency imports changed during verification")
+    for child in children:
+        conn.execute("INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports,depends_on) VALUES(?,?,?,?,?,?)",
+                     (child["node_id"], task_id, parent, child["statement"], json.dumps(child["imports"]),
+                      json.dumps(child["depends_on"])))
 
 
 def record(conn, node_id, epoch, result, tier="L1"):
@@ -182,7 +235,7 @@ class ProofMeshService:
         self.verifier = verifier or Verifier()
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
-                    child_specs=None, glue_proof=None, helpers="", allowed_imports=None):
+                    child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = ""):
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
         task_id = task_identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
@@ -195,21 +248,35 @@ class ProofMeshService:
         statement = proposition(frozen_statement, permitted)
         helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
         children = [] if child_specs is None else child_nodes(child_specs, imports, module_name, permitted)
+        children = prepare_children([dict(node_id=root, parent_node_id=None, imports=imports)], root, children)
         if helpers.strip() and not children:
             raise ValueError("initial helpers require a glue proof")
         if bool(children) != (glue_proof is not None):
             raise ValueError("initial children and glue_proof must be supplied together")
+        shared_prelude = normalize_sublemma_hygiene(string(shared_prelude, "shared_prelude", MAX_PROOF_BYTES, empty=True))
+        if shared_prelude:
+            if visible_source(shared_prelude) is None:
+                raise ValueError("unbalanced comment in shared_prelude")
+            guard = check_lean_source(shared_prelude, require_theorem=False, allow_sorry=False, forbid_global_simp=True)
+            if not guard.ok:
+                raise ValueError("; ".join(guard.errors))
+            sig = "theorem proofMeshSharedCheck : True"
+            source = shared_header(imports, shared_prelude) + sig + " := by trivial\n"
+            checked = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
+            if not checked.ok:
+                raise ValueError("; ".join(checked.errors))
         result = None
         if children:
             source, sig = obligation(module_name, statement, self._imports(imports, children),
-                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children, helpers)
+                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children, helpers,
+                                     shared_prelude=shared_prelude)
             result = self.verifier.verify(source, sig, target_module=module_name, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
-            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports)
-                            VALUES(?,?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports),
-                                                     self.verifier.backend, json.dumps(sorted(permitted))))
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports,shared_prelude)
+                            VALUES(?,?,?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports),
+                                                     self.verifier.backend, json.dumps(sorted(permitted)), shared_prelude))
             conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                             VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
                                                      "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
@@ -223,6 +290,7 @@ class ProofMeshService:
                     model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown"):
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
+            active = active_graph(conn, node["task_id"]) if child_specs is not None else []
             parent_id = node["parent_node_id"]
             statement = node["statement"]
             if new_statement is not None:
@@ -241,8 +309,12 @@ class ProofMeshService:
         permitted = node["allowed_imports"]
         target = node["module_name"]
         imports = node["imports"] if imports is None else modules(imports, target, permitted)
+        if node["shared_prelude"]:
+            imports = sorted(set(imports).union(node["task_imports"]))
+        imports = self._imports(imports, node["deps"])
         helpers = normalize_sublemma_hygiene(string(glue_helpers, "glue_helpers", MAX_PROOF_BYTES, empty=True))
         children = [] if child_specs is None else child_nodes(child_specs, imports, target, permitted)
+        children = prepare_children(active, node_id, children)
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
         proof_helpers = normalize_sublemma_hygiene(string(proof_helpers, "proof_helpers", MAX_PROOF_BYTES, empty=True))
@@ -266,7 +338,8 @@ class ProofMeshService:
         if status != "OPEN":
             source, sig = obligation(self._name(node), statement, self._imports(imports, children),
                                      glue_proof if children else proof_body, children,
-                                     helpers if children else proof_helpers, node_id=node_id if parent_id else None)
+                                     helpers if children else proof_helpers, node_id=node_id if parent_id else None,
+                                     deps=node["deps"], shared_prelude=node["shared_prelude"])
             result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
@@ -274,11 +347,7 @@ class ProofMeshService:
             current = self._node(conn, node_id)
             if current["status"] == "PRUNED" or current["version"] != node["version"]:
                 raise ValueError("node changed during replan")
-            conn.execute("""WITH RECURSIVE descendants(id) AS (
-                            SELECT node_id FROM nodes WHERE parent_node_id=? UNION ALL
-                            SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.id)
-                            UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
-                            WHERE node_id IN (SELECT id FROM descendants)""", (node_id,))
+            prune_descendants(conn, current)
             conn.execute("""UPDATE nodes SET version=version+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
@@ -322,13 +391,14 @@ class ProofMeshService:
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
-            task = required(conn, """SELECT task_id,module_name,frozen_statement,status,backend,merge_error
+            task = required(conn, """SELECT task_id,module_name,frozen_statement,shared_prelude,status,backend,merge_error
                                      FROM tasks WHERE task_id=?""", task_id)
-            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,
+            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,depends_on,
                      claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
             for n in nodes:
+                n["depends_on"] = json.loads(n["depends_on"])
                 n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"])
             return {**task, "nodes": nodes}
 
@@ -375,10 +445,16 @@ class ProofMeshService:
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, """SELECT n.*,t.module_name,t.backend,t.allowed_imports FROM nodes n JOIN tasks t USING(task_id)
-                                 WHERE node_id=?""", node_id)
+        node = required(conn, """SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,
+                                        t.imports AS task_imports
+                                 FROM nodes n JOIN tasks t USING(task_id) WHERE node_id=?""", node_id)
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
+        node["task_imports"] = json.loads(node["task_imports"])
+        dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
+                                       JOIN nodes n ON n.node_id=dep.value ORDER BY dep.key""", (node["depends_on"],))
+        node["depends_on"] = json.loads(node["depends_on"])
+        node["deps"] = [{**row, "imports": json.loads(row["imports"])} for row in dependencies]
         return node
 
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
@@ -410,13 +486,15 @@ class ProofMeshService:
                                  (agent_id, until, model_family, harness, model_id, harness_version,
                                   deadline, max_verify_attempts, token_budget, node_id)).fetchone()
             template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
-                                       node_id=node_id if node["parent_node_id"] else None)
+                                       node_id=node_id if node["parent_node_id"] else None,
+                                       deps=node["deps"], shared_prelude=node["shared_prelude"])
             checkpoint = json.loads(node["draft_checkpoint"] or "null")
             if checkpoint is not None:
                 for key in ("note", "partial_code", "helpers"):
                     if key in checkpoint:
                         checkpoint[key] = clean_peer_text(checkpoint[key])
-            return dict(node_id=node_id, template=template, signature=sig, lease_expires_at=until,
+            return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
+                        template=template, signature=sig, lease_expires_at=until,
                         model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version,
                         peer_data_policy=PEER_POLICY, budget=session_budget(claim, now),
                         planner_guidance=node["planner_guidance"],
@@ -487,6 +565,8 @@ class ProofMeshService:
             node = self._owned(conn, node_id, agent_id)
             children = [] if specs is None else child_nodes(
                 specs, node["imports"], node["module_name"], node["allowed_imports"], min_children=2, max_children=4)
+            if children:
+                children = prepare_children(active_graph(conn, node["task_id"]), node_id, children)
             maximum = node["max_verify_attempts"]
             if draft and maximum is not None and node["verify_attempts_used"] >= maximum:
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")
@@ -496,7 +576,8 @@ class ProofMeshService:
         helpers = normalize_sublemma_hygiene(string(helpers, "helpers", MAX_PROOF_BYTES, empty=True))
         body = normalize_sublemma_hygiene(string(body, "proof term", MAX_PROOF_BYTES))
         source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
-                                 body, children, helpers, node_id=node_id if node["parent_node_id"] else None)
+                                 body, children, helpers, node_id=node_id if node["parent_node_id"] else None,
+                                 deps=node["deps"], shared_prelude=node["shared_prelude"])
         with self._keep_lease_during_compile(node):
             result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"],
                                           allowed_imports=node["allowed_imports"])
@@ -529,9 +610,9 @@ class ProofMeshService:
         if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED','PRUNED')
                            LIMIT 1""", (task_id,)).fetchone():
             return None
-        rows = [{**r, "imports": json.loads(r["imports"])} for r in conn.execute(
+        rows = [{**r, "imports": json.loads(r["imports"]), "depends_on": json.loads(r["depends_on"])} for r in conn.execute(
             "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
-        task = required(conn, "SELECT module_name,frozen_statement,allowed_imports FROM tasks WHERE task_id=?", task_id)
+        task = required(conn, "SELECT module_name,frozen_statement,allowed_imports,shared_prelude FROM tasks WHERE task_id=?", task_id)
         merged = merge_task(task, rows, allowed_imports=set(json.loads(task["allowed_imports"])))
         conn.execute("UPDATE tasks SET status=?,merged_source=?,merge_error=? WHERE task_id=?",
                      ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,

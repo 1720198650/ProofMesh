@@ -169,6 +169,8 @@ def main():
     parser.add_argument("--db", default="proofmesh.sqlite3")
     parser.add_argument("--lease-ttl", type=int)
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--l1-timeout", type=int, help="local compiler timeout in seconds")
+    parser.add_argument("--l2-timeout", type=int, help="Docker preflight timeout in seconds")
     parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
@@ -181,7 +183,8 @@ def main():
         parser.error("expected token map")
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
-        service = ProofMeshService(db, Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks))
+        service = ProofMeshService(db, Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks,
+                                                l1_timeout=args.l1_timeout, l2_timeout=args.l2_timeout))
         if args.seed_demo:
             seed_demo(service)
         with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens) as server:
