@@ -62,6 +62,7 @@ class MergeResult:
 
 
 def merge_task(task, nodes, *, allowed_imports=None):
+    nodes = [node for node in nodes if node["status"] != "PRUNED"]
     children = defaultdict(list)
     for node in nodes:
         children[node["parent_node_id"]].append(node)

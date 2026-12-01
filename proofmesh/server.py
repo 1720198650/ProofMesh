@@ -5,6 +5,8 @@ import hmac
 import json
 import logging
 import os
+import re
+from pathlib import Path
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,10 +44,16 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin not in self.server.origins:
             self.reply(403, {"error": "origin denied"})
             return False
-        token = self.server.token
-        if token and not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + token).encode()):
-            self.reply(401, {"error": "bearer token required"})
-            return False
+        self.role, self.member_id = "planner", None
+        if self.server.credentials:
+            supplied = self.headers.get("Authorization", "").encode()
+            for secret, identity in self.server.credentials.items():
+                if hmac.compare_digest(supplied, ("Bearer " + secret).encode()):
+                    self.role, self.member_id = identity
+                    break
+            else:
+                self.reply(401, {"error": "bearer token required"})
+                return False
         return True
 
     def do_GET(self):
@@ -76,8 +84,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         path = urlsplit(self.path).path
-        if path not in ("/mcp", "/api/tasks"):
+        replan = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/replan", path)
+        if path not in ("/mcp", "/api/tasks") and not replan:
             return self.reply(404, {"error": "not found"})
+        if path != "/mcp" and self.role != "planner":
+            return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
         try:
@@ -89,11 +100,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error(None, -32700, "Parse error"))
         service = self.server.service
         if path == "/mcp":
-            response = dispatch(service, data)
+            response = dispatch(service, data, member_id=self.member_id if self.role == "prover" else None)
             return self.reply(202 if response is None else 200, response)
         try:
+            if replan:
+                task_id, node_id = replan.groups()
+                with service.db.transaction(write=False) as conn:
+                    if service._node(conn, node_id)["task_id"] != task_id:
+                        raise KeyError(node_id)
+                return self.reply(200, service.replan_node(node_id, **data))
             task = service.create_task(**data)
             self.reply(201, task)
+        except KeyError:
+            self.reply(404, {"error": "not found"})
         except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
             self.reply(400, {"error": str(exc)})
 
@@ -101,10 +120,24 @@ class Handler(BaseHTTPRequestHandler):
 class ProofMeshHTTPServer(ThreadingHTTPServer):
     daemon_threads = False
 
-    def __init__(self, address, service, token=None):
+    def __init__(self, address, service, token=None, tokens=None):
+        self.credentials = {}
+        if tokens is not None:
+            if not isinstance(tokens, dict) or not tokens:
+                raise ValueError("expected a nonempty token map")
+            for secret, identity in tokens.items():
+                if not isinstance(identity, dict):
+                    raise ValueError("invalid token identity")
+                member = identity.get("member_id")
+                role = identity.get("role")
+                if (not secret or not isinstance(member, str) or not member.strip()
+                        or ":" in member or role not in ("prover", "planner") or secret == token):
+                    raise ValueError("invalid or conflicting member credential")
+                self.credentials[secret] = (role, member)
+        if token:
+            self.credentials[token] = ("planner", None)
         super().__init__(address, Handler)
         self.service = service
-        self.token = token
         self.origins = {f"http://{host}:{self.server_port}" for host in ("localhost", "127.0.0.1", address[0])}
         origin = os.getenv("PROOFMESH_ORIGIN")
         if origin:
@@ -134,15 +167,20 @@ def main():
     parser.add_argument("--verifier-backend", choices=("lean", "mock"))
     parser.add_argument("--max-concurrent-checks", type=int, help="maximum concurrent compiler processes")
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
+    parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
     parser.add_argument("--seed-demo", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+    raw = Path(args.tokens_file).read_text() if args.tokens_file else os.getenv("PROOFMESH_TOKENS")
+    tokens = json.loads(raw) if raw is not None else None
+    if raw is not None and not isinstance(tokens, dict):
+        parser.error("expected token map")
     db = ProofMeshDB(args.db, args.lease_ttl)
     try:
         service = ProofMeshService(db, Verifier(args.verifier_backend, max_concurrency=args.max_concurrent_checks))
         if args.seed_demo:
             seed_demo(service)
-        with ProofMeshHTTPServer((args.host, args.port), service, args.token) as server:
+        with ProofMeshHTTPServer((args.host, args.port), service, args.token, tokens) as server:
             logging.info("ProofMesh listening on %s:%d (%s)", args.host, server.server_port, service.verifier.backend)
             server.serve_forever()
     except KeyboardInterrupt:

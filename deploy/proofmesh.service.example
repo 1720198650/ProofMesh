@@ -1,0 +1,18 @@
+[Unit]
+Description=ProofMesh team proving service
+After=network.target
+
+[Service]
+User=proofmesh
+Group=proofmesh
+WorkingDirectory=/var/lib/proofmesh
+StateDirectory=proofmesh
+EnvironmentFile=/etc/proofmesh/server.env
+ExecStart=/opt/proofmesh/venv/bin/proofmesh-server --host 127.0.0.1 --db /var/lib/proofmesh/team.sqlite3 --verifier-backend lean --tokens-file /etc/proofmesh/members.json
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

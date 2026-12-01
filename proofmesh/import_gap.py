@@ -1,0 +1,60 @@
+"""Import a gateway lease's public task fields into ProofMesh."""
+
+import argparse
+import json
+import os
+from contextlib import closing
+from pathlib import Path
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+
+from .db import ProofMeshDB
+from .service import MODULE, ProofMeshService, module_names, proposition, task_identifier
+from .verifier import Verifier
+
+
+def load_goldbach_lease(lease_path):
+    gap = json.loads(Path(lease_path).read_text(encoding="utf-8"))["gap"]
+    module = gap["module"]
+    if not isinstance(module, str) or not MODULE.fullmatch(module):
+        raise ValueError("invalid gap module")
+    imports = module_names(gap.get("imports", []))
+    return dict(task_id=task_identifier(gap["id"]), module_name=module,
+                frozen_statement=proposition(gap["statement"], imports), imports=imports)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("lease", nargs="?", default=".git/goldbach-lease.json")
+    dest = parser.add_mutually_exclusive_group(required=True)
+    dest.add_argument("--db")
+    dest.add_argument("--url")
+    parser.add_argument("--token", default=os.getenv("PROOFMESH_TOKEN"))
+    parser.add_argument("--verifier-backend", choices=("lean", "mock"))
+    parser.add_argument("--skeleton")
+    args = parser.parse_args(argv)
+    payload = load_goldbach_lease(args.lease)
+    if args.skeleton:
+        skeleton = json.loads(Path(args.skeleton).read_text(encoding="utf-8"))
+        payload["child_specs"] = [{key: child[key] for key in ("node_id", "statement", "imports") if key in child}
+                                  for child in skeleton["child_specs"]]
+        payload.update(glue_proof=skeleton["glue_proof"], helpers=skeleton.get("glue_helpers", ""))
+    if args.db:
+        with closing(ProofMeshDB(args.db)) as db:
+            ProofMeshService(db, Verifier(args.verifier_backend)).create_task(**payload)
+    else:
+        headers = {"Content-Type": "application/json"}
+        if args.token:
+            headers["Authorization"] = "Bearer " + args.token
+        request = Request(args.url, json.dumps(payload).encode(), headers)
+        with build_opener(NoRedirect).open(request, timeout=180):
+            pass
+    print(payload["task_id"])
+
+
+if __name__ == "__main__":
+    main()

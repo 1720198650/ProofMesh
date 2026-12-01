@@ -29,6 +29,13 @@ def identifier(value):
     return value
 
 
+def task_identifier(value):
+    # A Goldbach gap ID is a REST key, never a generated Lean identifier.
+    if isinstance(value, str) and re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)*", value):
+        return value
+    return identifier(value)
+
+
 def proposition(value, allowed_imports=None):
     value = string(value, "closed proposition", 16 * 1024).strip().replace("\r\n", "\n")
     if any(t in value for t in ("--", "/-", "-/")):
@@ -136,7 +143,7 @@ class ProofMeshService:
                     child_specs=None, glue_proof=None, helpers="", allowed_imports=None):
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
-        task_id = identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
+        task_id = task_identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
         root = identifier(root_node_id if root_node_id is not None else "root_" + uuid.uuid4().hex)
         imports = module_names([] if imports is None else imports)
         permitted = set(imports)
@@ -168,6 +175,59 @@ class ProofMeshService:
             if result:
                 record(conn, root, 0, result)
         return self.get_task_overview(task_id)
+
+    def replan_node(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
+                    glue_helpers="", imports=None):
+        with self.db.transaction(write=False) as conn:
+            node = self._node(conn, node_id)
+            parent_id = node["parent_node_id"]
+            statement = node["statement"]
+            if new_statement is not None:
+                statement = proposition(new_statement, node["allowed_imports"])
+                if statement != node["statement"]:
+                    if not parent_id:
+                        raise ValueError("cannot change frozen root statement")
+                    if self._node(conn, parent_id)["glue_proof"]:
+                        raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
+        if node["status"] == "PRUNED" or node["backend"] != self.verifier.backend:
+            raise ValueError("replan requires an active node with a matching backend")
+        if (child_specs is None) != (glue_proof is None):
+            raise ValueError("child_specs and glue_proof must be supplied together")
+        permitted = node["allowed_imports"]
+        target = node["module_name"]
+        imports = node["imports"] if imports is None else modules(imports, target, permitted)
+        helpers = normalize_sublemma_hygiene(string(glue_helpers, "glue_helpers", MAX_PROOF_BYTES, empty=True))
+        children = [] if child_specs is None else child_nodes(child_specs, imports, target, permitted)
+        if helpers.strip() and not children:
+            raise ValueError("glue_helpers require a glue proof")
+        if children:
+            glue_proof = normalize_sublemma_hygiene(string(glue_proof, "glue_proof", MAX_PROOF_BYTES))
+            source, sig = obligation(self._name(node), statement, self._imports(imports, children),
+                                     glue_proof, children, helpers, node_id=node_id if parent_id else None)
+            result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted)
+            if not result.ok:
+                raise ValueError("; ".join(result.errors))
+        with self.db.transaction() as conn:
+            current = self._node(conn, node_id)
+            if current["status"] == "PRUNED" or current["version"] != node["version"]:
+                raise ValueError("node changed during replan")
+            conn.execute("""WITH RECURSIVE descendants(id) AS (
+                            SELECT node_id FROM nodes WHERE parent_node_id=? UNION ALL
+                            SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.id)
+                            UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
+                            WHERE node_id IN (SELECT id FROM descendants)""", (node_id,))
+            conn.execute("""UPDATE nodes SET version=version+1,status=?,statement=?,imports=?,glue_proof=?,
+                            glue_helpers=?,verified_helpers='',verified_body=NULL,first_false_family=NULL,
+                            first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
+                            contributor=NULL,model_family=NULL,harness=NULL WHERE node_id=?""",
+                         ("DECOMPOSED" if children else "OPEN", statement, json.dumps(imports),
+                          glue_proof, helpers, node_id))
+            add_children(conn, node["task_id"], node_id, children)
+            if children:
+                record(conn, node_id, node["lease_epoch"], result)
+            conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
+                         (node["task_id"],))
+        return self.get_task_overview(node["task_id"])
 
     @staticmethod
     def _imports(imports, children):
@@ -309,7 +369,7 @@ class ProofMeshService:
     @staticmethod
     def _merge_if_ready(conn, node):
         task_id = node["task_id"]
-        if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED')
+        if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED','PRUNED')
                            LIMIT 1""", (task_id,)).fetchone():
             return None
         rows = [{**r, "imports": json.loads(r["imports"])} for r in conn.execute(
@@ -331,6 +391,8 @@ class ProofMeshService:
         result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"],
                                          allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
+            if required(conn, "SELECT merged_source FROM tasks WHERE task_id=?", task_id)["merged_source"] != task["merged_source"]:
+                raise ValueError("merged source changed during preflight")
             record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
             conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
                          ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))

@@ -47,6 +47,19 @@ def build_l2_command(source_path, image):
     ]
 
 
+def run_toolkit_guards(source_path, *, module, rel_path, community_imports=(),
+                       toolkit_dir=None, goldbach_repo=None):
+    toolkit_dir = toolkit_dir or os.getenv("PROOFMESH_TOOLKIT_DIR")
+    goldbach_repo = goldbach_repo or os.getenv("PROOFMESH_GOLDBACH_REPO")
+    if not toolkit_dir or not goldbach_repo:
+        return
+    script = Path(toolkit_dir, "scripts", "check_guards.py")
+    return subprocess.run([sys.executable, str(script), str(source_path), "--repo", str(goldbach_repo),
+                           "--module", module, "--rel-path", rel_path,
+                           "--community-imports", ",".join(community_imports)],
+                          capture_output=True, text=True, timeout=120, check=True)
+
+
 def run_compiler(cmd, *, output, cwd, timeout, local):
     options = dict(cwd=cwd, env={**os.environ, **CACHE_ENV}, stdout=output, stderr=subprocess.STDOUT)
     if not local or not hasattr(os, "wait4"):
@@ -87,15 +100,27 @@ class Verifier:
     def preflight(self, source, expected_signature, *, target_module=None, allowed_imports=None):
         return self._check(source, expected_signature, False, target_module, allowed_imports, l2=True)
 
-    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2):
+    def check_axioms(self, source, target_theorem, *, allowed_imports=None):
+        if not isinstance(target_theorem, str) or not target_theorem:
+            raise ValueError("expected target theorem name")
+        if self.backend != "lean":
+            raise ValueError("axiom audit requires Lean")
+        return self._check(source, None, False, target_theorem, allowed_imports, l2=False,
+                           audit_target=target_theorem)
+
+    def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
-        source = source if l2 else normalize_sublemma_hygiene(source)
+        source = source if l2 or audit_target else normalize_sublemma_hygiene(source)
         guard = check_lean_source(source, allowed_imports=set(allowed_imports or ()), target_module=target_module,
                                   forbid_global_simp=True, allow_sorry=allow_sorry)
         errors = list(guard.errors)
-        if guard.ok and not signature_present(source, signature):
+        if guard.ok and signature is not None and not signature_present(source, signature):
             errors.append("expected exactly one frozen theorem signature")
         backend = "docker" if l2 else self.backend
+        if l2 and target_module:
+            audit_target = target_module
+        if audit_target is not None and not re.fullmatch(r"[A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*", audit_target):
+            errors.append("invalid target theorem name")
         compiled = False
         peak = None
         if not errors:
@@ -108,7 +133,20 @@ class Verifier:
             else:
                 try:
                     with self._compile_slots:
-                        errors, compiled, peak = self._compile(source, l2, allow_sorry)
+                        if l2 and target_module:
+                            with tempfile.TemporaryDirectory() as tmp:
+                                path = Path(tmp, "Proof.lean")
+                                path.write_text(source, encoding="utf-8")
+                                run_toolkit_guards(path, module=target_module,
+                                                   rel_path="lean/" + target_module.replace(".", "/") + ".lean",
+                                                   community_imports=sorted(m for m in allowed_imports or ()
+                                                                            if m.startswith("Conjectures.")))
+                        if audit_target:
+                            errors, compiled, peak = self._compile(source, l2, False, audit_target)
+                        else:
+                            errors, compiled, peak = self._compile(source, l2, allow_sorry)
+                except subprocess.CalledProcessError as exc:
+                    errors.append("toolkit guard failed: " + (exc.stderr or exc.stdout or str(exc))[:4096])
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     errors.append(str(exc))
         fact = ""
@@ -120,9 +158,11 @@ class Verifier:
                             fact, round((time.monotonic() - start) * 1000), peak, backend, compiled,
                             "\n".join(errors)[:4096])
 
-    def _compile(self, source, l2, allow_sorry):
+    def _compile(self, source, l2, allow_sorry, audit_target=None):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as output:
             path = Path(tmp, "Proof.lean")
+            if audit_target:
+                source += f"\n#print axioms {audit_target}\n"
             path.write_text(source, encoding="utf-8")
             if l2:
                 # The container runs as an unprivileged user.
@@ -141,4 +181,17 @@ class Verifier:
                 output.seek(0)
                 if any(b"declaration uses 'sorry'" in line for line in output):
                     return ["compiler reported a placeholder in a strict proof"], True, peak
+            if audit_target:
+                size = output.seek(0, os.SEEK_END)
+                output.seek(max(0, size - 8192))
+                tail = output.read().decode(errors="replace").rstrip()
+                name = re.escape(audit_target)
+                if not re.search(rf"^'{name}' does not depend on any axioms\Z", tail, re.M):
+                    match = re.search(rf"^'{name}' depends on axioms:\s*\[([^\]]+)\]\Z", tail, re.M)
+                    if not match:
+                        return ["missing or malformed Lean axiom report"], True, peak
+                    axioms = {item.strip() for item in match[1].split(",")}
+                    forbidden = axioms - {"propext", "Classical.choice", "Quot.sound"}
+                    if forbidden:
+                        return ["unapproved axioms: " + ", ".join(sorted(forbidden))], True, peak
             return [], True, peak

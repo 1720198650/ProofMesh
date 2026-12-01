@@ -78,3 +78,9 @@ codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_
 准备离开时用 save_checkpoint 保存代码、下一步和 release=true。确认某方案失败时用 report_failure 提交具体策略、短诊断与建议，该工具会立即释放租约。
 若租约失效，重新查看节点状态。仅使用团队内部 MCP，真实未核验证明、官方凭据和租约保留在私有环境。
 ```
+
+## 团队令牌与交接
+
+向规划者领取自己的 prover 令牌，存入客户端的 `PROOFMESH_TOKEN`。例如成员 alice 用 `alice` 或 `alice:cursor` 认领，后续提交使用同一个 agent_id。草稿和提交都可携带局部 Lean 声明 `helpers`。拆分时把每个子目标的多行闭合命题原样放入 `statement`，胶水可直接引用子节点 ID。
+
+节点进入 NEEDS_REPLAN 时，将节点 ID 和失败依据交给规划者。规划者在较高配 Linux 节点使用 `replan_node` 替换旧分支。重新查看开放节点后再认领。网关使用 `proofmesh-import-gap` 导入题目，L2 可启用 toolkit 的 `check_guards.py`。成员只需连接团队 MCP。

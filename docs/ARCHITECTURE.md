@@ -33,7 +33,7 @@
 
 ## 接口和权限
 
-`POST /mcp` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 和 `tools/call`，使用无状态 JSON 响应。通知返回 HTTP 202 空正文。配置 `PROOFMESH_TOKEN` 或 `--token` 后，所有 API 和 MCP 数据请求都需要 Bearer 凭据。外部反向代理可用 `PROOFMESH_ORIGIN=https://团队域名` 声明允许的浏览器来源。单个团队令牌也可访问建题 REST 接口，此演示适用于受信任成员。
+`POST /mcp` 支持 `initialize`、`notifications/initialized`、`ping`、`tools/list` 和 `tools/call`，使用无状态 JSON 响应。通知返回 HTTP 202 空正文。配置 `PROOFMESH_TOKEN` 或 `--token` 后，所有 API 和 MCP 数据请求都需要 Bearer 凭据。外部反向代理可用 `PROOFMESH_ORIGIN=https://团队域名` 声明允许的浏览器来源。单令牌模式授予 planner 权限，多成员模式见下文。
 
 - `GET /api/health` 返回后端和健康状态。`GET /api/tasks` 返回任务摘要。
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports` 及成对出现的 `child_specs, glue_proof`。
@@ -48,6 +48,36 @@
 
 **合并。** 所有导入去重排序后放在绝对顶部。按依赖先后为叶子证明和中间胶水生成 `section / namespace ProofMesh.Node_<id> / theorem goal / end`。每个胶水证明通过有类型的局部 `have` 绑定已完成的子定理，根定理使用冻结的完整模块名。整文件再次过 guard。返回的 `MERGED` 表示拼装与静态检查完成。静态检查统计直接社区导入，平台的传递闭包仍由官方环境检查。
 
-**L2 整文件。** 设置 `PROOFMESH_L2_IMAGE` 指向本机预装的固定镜像，镜像 WORKDIR 需包含项目和只读缓存，并提供 `lake`、`lean`、`timeout`。最后一个证明提交后自动执行 Docker 预检。管理员可调用 `service.run_preflight(task_id)` 重跑。仅挂载合并文件，禁网，根文件系统只读，128 PID、6 CPU、12 GiB RAM 和同额 memory-swap，单文件 256 MiB，容器内编译限时 900 秒。容器启动失败与编译失败都会记录并保留合并文件。未配置镜像时止于 `MERGED`。
+**L2 整文件。** 设置 `PROOFMESH_L2_IMAGE` 指向本机预装的固定镜像，镜像 WORKDIR 需包含项目和只读缓存，并提供 `lake`、`lean`、`timeout`。最后一个证明提交后自动执行 Docker 预检。管理员可调用 `service.run_preflight(task_id)` 重跑。仅挂载合并文件，禁网，根文件系统只读，限制进程数、CPU 和内存，单文件 256 MiB，容器内编译限时 900 秒。容器启动失败与编译失败都会记录并保留合并文件。未配置镜像时止于 `MERGED`。
 
 **L3 官方核验。** 管理员在持有正式租约的隔离网关复核原题、依赖闭包、工具链和资源限制，通过原版 `tools/goldbach.py submit` 完成官方流程。ProofMesh 演示不连接平台提交接口。
+
+## 规划和团队运行
+
+`POST /api/tasks/<task_id>/nodes/<node_id>/replan` 调用 `replan_node`。空对象重新开放该节点。提供 `child_specs`、`glue_proof` 和可选的 `glue_helpers` 时先验证胶水，再原子替换子树。现有后代标记为 PRUNED 并释放租约，保留历史，新增节点使用全新的 ID。节点版本递增，旧草稿、已合并文件及当前失败标记清空。要调整已被父胶水引用的命题，重规划其父节点。根命题始终冻结。
+
+闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。导入器的骨架使用 `glue_helpers`，内部映射到建题的 `helpers`。网关可运行 `proofmesh-import-gap --db team.sqlite3 --verifier-backend lean`，或通过 HTTPS POST 到完整建题 URL。
+
+`--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指定令牌文件，也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录运行以下命令生成一个 planner 和两个 prover 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
+
+```sh
+umask 077
+python3 - <<'PYTHON' > members.json
+import json
+import secrets
+roles = {"lead": "planner", "alice": "prover", "bob": "prover"}
+print(json.dumps({secrets.token_urlsafe(32): {"member_id": m, "role": r} for m, r in roles.items()}))
+PYTHON
+```
+
+成员只通过 HTTP 或远端 stdio 代理连接，数据库和本地 stdio 留给管理员。
+
+较高配 Linux 节点使用部署模板时，将固定版本的 Lake 项目和公开依赖作为独立 Docker 构建上下文，排除 .git、凭据和私有证明。以仓库根目录为当前目录执行：
+
+```sh
+docker build -f deploy/Dockerfile.verifier -t proofmesh-l2:4.36.0 "$PUBLIC_LAKE_CONTEXT"
+```
+
+模板使用 Linux x86_64 工具链，在构建阶段预热项目缓存。服务账户需要能找到同版本的 lake；在 systemd EnvironmentFile 配置 PATH、PROOFMESH_LEAN_PROJECT、PROOFMESH_ORIGIN 和可选的 PROOFMESH_L2_IMAGE。Caddy 使用 PROOFMESH_DOMAIN 指定对外域名。
+
+本地 `Verifier("lean").check_axioms(source, target_theorem, allowed_imports=...)` 对通过静态检查的源码追加临时查询。L2 同样审计根定理的传递公理，只允许 propext、Classical.choice 和 Quot.sound。为 L2 同时配置 `PROOFMESH_TOOLKIT_DIR`（goldbach-grh-circle-toolkit）和 `PROOFMESH_GOLDBACH_REPO`（Goldbach 检出目录），并让服务账户能调用 Node.js，预检就会先运行 toolkit 的 `scripts/check_guards.py` 检查原始合并文件、导入及闭包。失败会计入预检结果。

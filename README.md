@@ -37,7 +37,7 @@ python -m pip install -e .
 proofmesh-server --db demo.sqlite3 --seed-demo --verifier-backend mock
 ```
 
-私有部署通过环境变量 `PROOFMESH_TOKEN` 配置团队令牌，并在 HTTPS 反向代理后提供服务。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
+私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
 
 ## 掉线后保留了什么
 
@@ -61,3 +61,13 @@ flowchart LR
 合并文件遵守顶部导入、命名空间隔离、禁用占位证明等静态约束。线上提交前还需核对冻结签名、固定工具链、社区依赖传递闭包，完成干净环境编译和官方内核复核。L3 由管理员通过原版 `tools/goldbach.py submit` 执行。本演示的终点是本地合并或已配置的 L2 预检。
 
 [可行性与平台规则依据](feasibility_report.md) · [架构与接口](docs/ARCHITECTURE.md) · [成员接入](docs/MEMBER_ONBOARDING.md) · [贡献指南](CONTRIBUTING.md)
+
+## 团队部署
+
+在较高配 Linux 节点部署 Verifier。将每位成员的内部令牌写入服务账户可读的私有 JSON 文件，通过 `--tokens-file` 加载。网关使用 planner 令牌导入任务，成员使用各自的 prover 令牌连接 MCP。systemd、Caddy 和 L2 镜像模板在 [deploy](deploy/)。
+
+```sh
+proofmesh-import-gap .git/goldbach-lease.json --url https://proof.example.org/api/tasks
+```
+
+设置 `PROOFMESH_TOKEN` 为内部 planner 令牌。导入器只提取 gap ID、模块、命题和导入。可追加 `--skeleton skeleton.json` 提供初始拆分。成员可提交多行命题和节点局部 `helpers`。规划者通过 `replan_node` 替换子树。可选 toolkit 的 `check_guards.py` 接入方式见[架构与接口](docs/ARCHITECTURE.md)。

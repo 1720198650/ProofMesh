@@ -53,7 +53,7 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message):
+def dispatch(service, message, *, member_id=None):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -82,6 +82,10 @@ def dispatch(service, message):
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
+        if member_id is not None and "agent_id" in args:
+            agent = args["agent_id"]
+            if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
+                return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
         try:
             value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
