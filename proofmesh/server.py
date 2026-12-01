@@ -10,13 +10,13 @@ from pathlib import Path
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .dashboard import PAGE
 from .db import ProofMeshDB
 from .demo_task import seed_demo
 from .rpc import dispatch, error
-from .service import ProofMeshService
+from .service import ProofMeshService, authenticated_as, member_identifier
 from .verifier import Verifier
 
 
@@ -75,6 +75,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(405)
         parts = path.strip("/").split("/")
         try:
+            if path == "/api/dispatch/queue":
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                return self.reply(200, service.get_dispatch_queue(
+                    model_family=query.get("model_family", ["unknown"])[0], required_tags=query.get("required_tags"),
+                    limit=int(query.get("limit", ["50"])[0])))
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 3:
                     return self.reply(200, service.get_task_overview(parts[2]))
@@ -84,6 +89,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(200, service.get_merged_proof(parts[2]))
                 if len(parts) == 4 and parts[3] == "credits":
                     return self.reply(200, service.get_task_credits(parts[2]))
+        except ValueError as exc:
+            return self.reply(400, {"error": str(exc)})
         except KeyError:
             pass
         self.reply(404, {"error": "not found"})
@@ -93,9 +100,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = urlsplit(self.path).path
         node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
-        if path not in ("/mcp", "/api/tasks") and not node_route:
+        policy_route = re.fullmatch(r"/api/tasks/([^/]+)/policy", path)
+        if path not in ("/mcp", "/api/tasks") and not (node_route or policy_route):
             return self.reply(404, {"error": "not found"})
-        if path != "/mcp" and self.role != "planner":
+        if path != "/mcp" and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -111,16 +119,21 @@ class Handler(BaseHTTPRequestHandler):
             response = dispatch(service, data, member_id=self.member_id, role=self.role)
             return self.reply(202 if response is None else 200, response)
         try:
-            if node_route:
-                task_id, node_id, action = node_route.groups()
-                with service.db.transaction(write=False) as conn:
-                    if service._node(conn, node_id)["task_id"] != task_id:
-                        raise KeyError(node_id)
-                tool = {"replan": service.replan_node, "guidance": service.set_node_guidance,
-                        "release": service.force_release_node}[action]
-                return self.reply(200, tool(node_id, **data))
-            task = service.create_task(**data)
-            self.reply(201, task)
+            with authenticated_as(self.role, self.member_id):
+                if policy_route:
+                    return self.reply(200, service.update_task_policy(policy_route[1], **data))
+                if node_route:
+                    task_id, node_id, action = node_route.groups()
+                    with service.db.transaction(write=False) as conn:
+                        if service._node(conn, node_id)["task_id"] != task_id:
+                            raise KeyError(node_id)
+                    tool = {"replan": service.replan_node, "guidance": service.set_node_guidance,
+                            "release": service.force_release_node}[action]
+                    return self.reply(200, tool(node_id, **data))
+                task = service.create_task(**data)
+                self.reply(201, task)
+        except PermissionError as exc:
+            self.reply(403, {"error": str(exc)})
         except KeyError:
             self.reply(404, {"error": "not found"})
         except (ValueError, TypeError, sqlite3.IntegrityError) as exc:
@@ -140,8 +153,8 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
                     raise ValueError("invalid token identity")
                 member = identity.get("member_id")
                 role = identity.get("role")
-                if (not secret or not isinstance(member, str) or not member.strip()
-                        or ":" in member or role not in ("prover", "planner") or secret == token):
+                member_identifier(member)
+                if not isinstance(secret, str) or not secret or role not in ("prover", "planner", "admin") or secret == token:
                     raise ValueError("invalid or conflicting member credential")
                 self.credentials[secret] = (role, member)
         if token:

@@ -20,7 +20,7 @@ from urllib.request import Request, build_opener
 
 from . import import_gap, server
 from .db import ProofMeshDB
-from .service import ProofMeshService
+from .service import ProofMeshService, member_identifier
 from .smoke import run_smoke
 from .verifier import Verifier
 
@@ -105,14 +105,16 @@ def atomic_write(path, content, *, replace=True):
 
 
 def init_tokens(args):
-    names = [args.planner]
-    if args.provers is not None:
-        names.extend(args.provers.split(","))
-    names = [name.strip() for name in names]
-    if any(not name or ":" in name for name in names) or len(set(names)) != len(names):
-        raise ValueError("member names must be nonempty, unique, and contain no colon")
-    tokens = {"pm_" + secrets.token_urlsafe(32): {"member_id": name, "role": "planner" if i == 0 else "prover"}
-              for i, name in enumerate(names)}
+    members = {}
+    for role, names in (("planner", args.planner), ("prover", args.provers), ("admin", args.admins)):
+        if names is None:
+            continue
+        for name in names.split(","):
+            member = member_identifier(name.strip())
+            if member in members:
+                raise ValueError("member names must be unique")
+            members[member] = role
+    tokens = {"pm_" + secrets.token_urlsafe(32): {"member_id": member, "role": role} for member, role in members.items()}
     content = json.dumps(tokens, ensure_ascii=False, indent=2)
     try:
         atomic_write(args.out, content + "\n", replace=args.force)
@@ -131,7 +133,8 @@ def read_payload(args, resource=""):
     if args.url:
         if urlsplit(args.url).scheme not in {"http", "https"}:
             raise ValueError("expected an HTTP(S) server URL")
-        url = args.url.rstrip("/") + ("/api/leaderboard" if resource == "leaderboard" else "/api/tasks")
+        paths = {"leaderboard": "/api/leaderboard", "dispatch-queue": "/api/dispatch/queue"}
+        url = args.url.rstrip("/") + paths.get(resource, "/api/tasks")
         if task is not None:
             url += "/" + quote(task, safe="")
         if resource and task is not None:
@@ -142,6 +145,12 @@ def read_payload(args, resource=""):
     if not args.db.is_file():
         raise ValueError(f"database does not exist: {args.db}")
     with closing(ProofMeshDB(args.db)) as db:
+        if resource == "dispatch-queue":
+            with db.transaction(write=False) as conn:
+                backends = [row[0] for row in conn.execute(
+                    "SELECT DISTINCT backend FROM tasks WHERE status='ACTIVE' AND dispatch_enabled=1")]
+            verifier = Verifier(backends[0] if len(backends) == 1 else None)
+            return ProofMeshService(db, verifier).get_dispatch_queue()
         service = ProofMeshService(db)
         if resource == "leaderboard":
             return service.get_leaderboard()
@@ -158,7 +167,11 @@ def status(args):
             print_json(data)
         else:
             for task in data:
-                print(task["task_id"], task["module_name"], task["status"], task["backend"], sep="  ")
+                fields = [task["task_id"], task["module_name"], task["status"], task["backend"]]
+                if "priority" in task:
+                    fields.extend([f"owner={task['owner_planner'] or '—'}", f"priority={task['priority']}",
+                                   f"open={task['open_nodes']}", f"leased={task['leased_nodes']}"])
+                print(*fields, sep="  ")
             if not data:
                 print("No tasks")
         return
@@ -225,6 +238,19 @@ def leaderboard(args):
         print(data["leaderboard_markdown"])
 
 
+def dispatch_queue(args):
+    data = read_payload(args, "dispatch-queue")
+    if args.json:
+        print_json(data)
+        return
+    print(f"Dispatch queue ({data['backend']})")
+    for rank, node in enumerate(data["queue"], 1):
+        print(rank, node["task_id"], node["node_id"], f"priority={node['priority']}",
+              f"load={node['fair_share_load']:.3f}", sep="  ")
+    if not data["queue"]:
+        print("No claimable open nodes")
+
+
 def smoke_test(args):
     start = time.monotonic()
     try:
@@ -255,14 +281,15 @@ def main(argv=None):
     p = commands.add_parser("init-tokens", help="generate private member credentials")
     p.add_argument("--planner", required=True)
     p.add_argument("--provers")
+    p.add_argument("--admins")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
     for command, handler in (("status", status), ("export-merged", export_merged),
-                             ("credits", credits), ("leaderboard", leaderboard)):
+                             ("credits", credits), ("leaderboard", leaderboard), ("dispatch-queue", dispatch_queue)):
         p = commands.add_parser(command)
-        if command != "leaderboard":
+        if command not in ("leaderboard", "dispatch-queue"):
             p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)

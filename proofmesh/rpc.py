@@ -6,10 +6,11 @@ import sqlite3
 
 from . import __version__
 from .db import FAILURE_CLASSES
-from .service import ProofMeshService
+from .service import ProofMeshService, authenticated_as
 
 PROVER_TOOLS = {
     "list_open_nodes": "List claimable nodes in a task.",
+    "claim_next_node": "Lease the highest ranked open node across eligible tasks.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
@@ -19,6 +20,8 @@ PROVER_TOOLS = {
     "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
 PLANNER_TOOLS = {
+    "get_dispatch_queue": "Inspect the host dispatch ranking for a model family and tags.",
+    "update_task_policy": "Update task ownership, collaboration and dispatch settings.",
     "get_task_overview": "Inspect the proof DAG, leases, authoritative guidance and current failure history.",
     "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
     "replan_node": "Replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
@@ -48,13 +51,19 @@ def tool_definition(name):
         if key == "child_specs":
             bounds = (2, 4) if name == "submit_refinement" else (1, 8)
             schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
-        elif key in ("imports", "allowed_imports"):
+        elif key in ("imports", "allowed_imports", "task_ids", "exclude_task_ids", "tags", "required_tags", "co_planners"):
             schema = {"type": "array", "items": {"type": "string"}}
         elif key == "shared_prelude":
             schema["description"] = "Task-wide Lean declarations in the ProofMesh.Shared namespace."
         elif key == "helpers":
             schema["description"] = "Node-local Lean declarations available to the proof term."
-        elif key == "release":
+        elif key == "owner_planner":
+            schema = {"type": ["string", "null"]}
+        elif key in ("priority", "limit"):
+            schema = {"type": "integer", "minimum": 1}
+            if key == "priority":
+                schema["maximum"] = 100
+        elif key in ("release", "dispatch_enabled"):
             schema = {"type": "boolean"}
         elif key in ("available_minutes", "max_verify_attempts"):
             schema = {"type": "integer", "minimum": 1, "maximum": 10080 if key == "available_minutes" else 10000}
@@ -68,7 +77,7 @@ def tool_definition(name):
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:
             required.append(key)
-        elif param.default is not None:
+        elif param.default is not None and key != "owner_planner":
             schema["default"] = param.default
         fields[key] = schema
     return dict(name=name, description=DESCRIPTIONS[name], inputSchema=dict(
@@ -98,28 +107,31 @@ def dispatch(service, message, *, member_id=None, role="planner"):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        names = DESCRIPTIONS if role == "planner" else PROVER_TOOLS
+        names = DESCRIPTIONS if role in ("planner", "admin") else PROVER_TOOLS
         result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
-        if name in PLANNER_TOOLS and role != "planner":
+        if name in PLANNER_TOOLS and role not in ("planner", "admin"):
             return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
         try:
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
-        if role != "planner" and member_id is not None and "agent_id" in args:
+        if role == "prover" and member_id is not None and "agent_id" in args:
             agent = args["agent_id"]
             if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")
         try:
-            value = tool(**args)
+            with authenticated_as(role, member_id):
+                value = tool(**args)
             result = {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "isError": False}
             if isinstance(value, dict) and value.get("ok") is False:
                 result["isError"] = True
+        except PermissionError as exc:
+            return error(rpc_id, -32003, str(exc))
         except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as exc:
             result = {"content": [{"type": "text", "text": str(exc)}], "isError": True}
     else:

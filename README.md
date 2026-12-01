@@ -4,13 +4,13 @@
 
 ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
-仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 8 个，Planner 15 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 9 个，Planner 和 Admin 各 19 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
 一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
 ## Codex CLI 快速接入
 
-从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN`、任务 ID 和成员 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
+从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN` 和成员 ID；定向参与时再取得任务 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
 
 **默认不设时间和 Token 上限。** Codex 可直接连接 Streamable HTTP 开工：
 
@@ -72,9 +72,11 @@ proofmesh serve --db demo.sqlite3 --seed-demo --verifier-backend mock
 房主可用 `proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT"` 核对工具链和 Mathlib 缓存，用 `proofmesh smoke-test --backend lean` 在临时黑板演练认领、验证、拆分和合并。默认的 `proofmesh smoke-test` 使用 mock。
 
 ```sh
-proofmesh init-tokens --planner alice --provers bob,chen --out team-tokens.json
+proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out team-tokens.json
 proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-backend lean
 ```
+
+具名 Planner 建题后成为 `owner_planner`，可用 `update_task_policy` 添加 `co_planners`、调整 `priority` 或暂停自动派发。Admin 可管理全黑板。Prover 调用 `claim_next_node` 即可从多位 Planner 的任务中认领下一节点，指定节点时仍可用 `claim_node`。控制台、`GET /api/dispatch/queue` 和 `proofmesh dispatch-queue --url "$BASE"` 展示同一排名，Planner 和 Admin 也可调用 MCP 的 `get_dispatch_queue`。
 
 用 `proofmesh status --db team.sqlite3` 查看任务 ID。任务合并后可用 `proofmesh export-merged "$TASK_ID" --db team.sqlite3 --check-axioms --out Proof.lean` 导出经 Lean 公理检查的源码。远程操作可把 `--db team.sqlite3` 换成 `--url "$BASE"`，并通过环境变量 `PROOFMESH_TOKEN` 提供令牌。控制台显示最近验证耗时和峰值内存，Planner 可直接设置指导或释放租约。
 

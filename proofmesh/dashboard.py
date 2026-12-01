@@ -27,7 +27,11 @@ output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:non
 <output id="message" aria-live="polite"></output>
 <div id="workspace" hidden>
 <section><div class="row heading"><h2 id="name"></h2><span id="state"></span></div><div class="row" id="counts"></div>
+<div class="row toolbar" id="policy"></div>
 <div class="row progress"><label for="progress">已验证叶子</label><progress id="progress"></progress><span id="fraction"></span></div></section>
+<section><h2>集群调度队列 · Auto-Dispatch Queue</h2>
+<div class="table-wrap"><table><thead><tr><th>顺位</th><th>任务</th><th>负责人</th><th>节点</th><th>优先级</th><th>依赖</th><th>租约 / 权重</th></tr></thead>
+<tbody id="queue"></tbody></table></div></section>
 <section id="shared" hidden><details><summary>共享前置声明 · shared_prelude</summary><pre id="prelude"></pre></details></section>
 <section><h2>证明节点与租约</h2><div id="nodes"></div></section>
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
@@ -79,7 +83,7 @@ function tick() {
     timer.textContent = Math.max(0, Math.ceil(Number(timer.dataset.expiry) - Date.now()/1000)) + ' s';
   }
 }
-function renderNodes(nodes, base, role) {
+function renderNodes(nodes, base, canManage) {
   const children = new Map();
   for (const n of nodes) {
     if (!children.has(n.parent_node_id)) children.set(n.parent_node_id, []);
@@ -110,7 +114,7 @@ function renderNodes(nodes, base, role) {
       lease.append(timer, badge((n.model_id === 'unknown' ? n.model_family : n.model_id) + ' · ' + n.harness));
       card.append(lease);
     }
-    if (role === 'planner' && !['VERIFIED','PRUNED'].includes(n.status)) {
+    if (canManage && !['VERIFIED','PRUNED'].includes(n.status)) {
       const path = base + '/nodes/' + encodeURIComponent(n.node_id);
       const controls = element('div', null, 'row');
       controls.append(plannerButton('设置指导', path + '/guidance', () => {
@@ -152,7 +156,7 @@ function renderMembers(id, members) {
   }
   container.replaceChildren(table);
 }
-function render(task, health, merged, credits, runs, board, base) {
+function render(task, health, merged, credits, runs, board, dispatch, base) {
   renderMembers('task-members', credits.members);
   renderMembers('leaderboard', board.members);
   el('formula').textContent = board.scoring_formula;
@@ -168,7 +172,40 @@ function render(task, health, merged, credits, runs, board, base) {
   el('fraction').textContent = done + ' / ' + leaves.length;
   el('prelude').textContent = task.shared_prelude;
   el('shared').hidden = !task.shared_prelude;
-  renderNodes(task.nodes, base, health.role);
+  const canManage = health.role === 'admin' || (health.role === 'planner' &&
+    (health.member_id === null || task.owner_planner === null ||
+     health.member_id === task.owner_planner || task.co_planners.includes(health.member_id)));
+  const policy = el('policy');
+  policy.replaceChildren(badge('负责人 · ' + (task.owner_planner ?? '未指定')), badge('优先级 ' + task.priority),
+                         badge(task.dispatch_enabled ? '派发中' : '派发已暂停'), ...task.tags.map(badge));
+  if (canManage) {
+    policy.append(plannerButton('调整优先级', base + '/policy', () => {
+      const value = prompt('任务优先级（1–100）', String(task.priority));
+      if (value === null) return null;
+      const priority = Number(value);
+      if (!Number.isInteger(priority) || priority < 1 || priority > 100) {
+        el('message').textContent = '请输入 1–100 之间的整数';
+        return null;
+      }
+      return {priority};
+    }), plannerButton(task.dispatch_enabled ? '暂停派发' : '恢复派发', base + '/policy',
+                      () => ({dispatch_enabled: !task.dispatch_enabled})));
+  }
+  el('queue').replaceChildren(...dispatch.queue.map((n, i) => {
+    const row = element('tr');
+    for (const value of [i + 1, n.task_id, n.owner_planner ?? '—', n.node_id, n.priority,
+                         n.deps_ready ? '就绪' : '等待', n.active_leased_in_task + ' / ' + n.priority])
+      row.append(element('td', value));
+    return row;
+  }));
+  if (!dispatch.queue.length) {
+    const row = element('tr');
+    const cell = element('td', '暂无可派发节点');
+    cell.colSpan = 7;
+    row.append(cell);
+    el('queue').append(row);
+  }
+  renderNodes(task.nodes, base, canManage);
   el('runs').replaceChildren(...runs.map(r => {
     const row = element('tr');
     for (const v of [r.node_id, r.tier, r.backend, r.ok ? '通过' : '失败', r.duration_ms, r.peak_rss_mb ?? '—'])
@@ -209,11 +246,11 @@ async function update() {
       return;
     }
     const base = '/api/tasks/' + encodeURIComponent(id);
-    const data = await Promise.all([api(base), api(base+'/merged'), api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard')]);
+    const data = await Promise.all([api(base), api(base+'/merged'), api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard'), api('/api/dispatch/queue')]);
     if (seq !== serial) return;
     const view = JSON.stringify([health, ...data]);
     if (view !== lastView) {
-      render(data[0], health, data[1], data[2], data[3], data[4], base);
+      render(data[0], health, data[1], data[2], data[3], data[4], data[5], base);
       lastView = view;
     }
     el('workspace').hidden = false;

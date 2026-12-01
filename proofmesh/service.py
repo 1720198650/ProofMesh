@@ -1,5 +1,6 @@
 """Lease-aware transactions for prover and planner operations."""
 
+import heapq
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import unicodedata
 import uuid
 from collections import Counter, defaultdict
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 
 from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
@@ -97,6 +99,68 @@ def task_identifier(value):
     if isinstance(value, str) and re.fullmatch(r"L-[a-z0-9]+(?:-[a-z0-9]+)*", value):
         return value
     return identifier(value)
+
+
+def member_identifier(value):
+    string(value, "member_id", 80)
+    if ":" in value:
+        raise ValueError("member_id cannot contain a colon")
+    return value
+
+
+def normalized_tag(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", value, re.ASCII | re.I):
+        raise ValueError("invalid tag")
+    return value.lower()
+
+
+def unique_list(values, name, validate, maximum=None):
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise ValueError(f"{name} must be a list")
+    result = list(dict.fromkeys(validate(value) for value in values))
+    if maximum is not None and len(result) > maximum:
+        raise ValueError(f"{name} accepts at most {maximum} unique entries")
+    return result
+
+
+def dispatch_flag(value):
+    if type(value) is not bool:
+        raise ValueError("dispatch_enabled must be boolean")
+    return value
+
+
+def task_metadata(row):
+    return {**row, "tags": json.loads(row["tags"]), "co_planners": json.loads(row["co_planners"]),
+            "dispatch_enabled": bool(row["dispatch_enabled"])}
+
+
+# Local service and stdio callers are trusted. HTTP credentials are scoped to a single call.
+_identity = ContextVar("proofmesh_identity", default=("planner", None))
+_UNSET = object()
+
+
+@contextmanager
+def authenticated_as(role, member_id):
+    token = _identity.set((role, member_id))
+    try:
+        yield
+    finally:
+        _identity.reset(token)
+
+
+def assert_can_manage_task(conn, task_id, *, change_members=False):
+    task = required(conn, "SELECT owner_planner,co_planners FROM tasks WHERE task_id=?", task_id)
+    role, member = _identity.get()
+    if role == "admin" or (role == "planner" and member is None):
+        return
+    if role == "planner":
+        if member == task["owner_planner"]:
+            return
+        if not change_members and (task["owner_planner"] is None or member in json.loads(task["co_planners"])):
+            return
+    raise PermissionError("task belongs to another planner")
 
 
 def proposition(value, allowed_imports=None):
@@ -372,7 +436,23 @@ class ProofMeshService:
         self.verifier = verifier or Verifier()
 
     def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
-                    child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = ""):
+                    child_specs=None, glue_proof=None, helpers="", allowed_imports=None, shared_prelude: str = "",
+                    owner_planner=None, co_planners=None, priority=10, tags=None, dispatch_enabled=True):
+        role, member = _identity.get()
+        if role not in ("planner", "admin"):
+            raise PermissionError("planner role required")
+        if role == "planner" and member is not None:
+            if owner_planner is not None and owner_planner != member:
+                raise PermissionError("task belongs to another planner")
+            owner_planner = member
+        if owner_planner is not None:
+            member_identifier(owner_planner)
+        co_planners = unique_list(co_planners, "co_planners", member_identifier, 32)
+        tags = unique_list(tags, "tags", normalized_tag, 16)
+        if priority is None:
+            raise ValueError("priority must be an integer from 1 to 100")
+        bounded_integer(priority, "priority", 100)
+        dispatch_flag(dispatch_enabled)
         if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
             raise ValueError("expected Conjectures.Area.Name")
         task_id = task_identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
@@ -411,9 +491,12 @@ class ProofMeshService:
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
-            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,allowed_imports,shared_prelude)
-                            VALUES(?,?,?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports),
-                                                     self.verifier.backend, json.dumps(sorted(permitted)), shared_prelude))
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
+                            allowed_imports,shared_prelude,owner_planner,co_planners,priority,tags,dispatch_enabled)
+                            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                         (task_id, module_name, statement, json.dumps(imports), self.verifier.backend,
+                          json.dumps(sorted(permitted)), shared_prelude, owner_planner, json.dumps(co_planners),
+                          priority, json.dumps(tags), dispatch_enabled))
             conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                             VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
                                                      "DECOMPOSED" if children else "OPEN", glue_proof, helpers))
@@ -429,6 +512,7 @@ class ProofMeshService:
         tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
+            assert_can_manage_task(conn, node["task_id"])
             active = active_graph(conn, node["task_id"]) if child_specs is not None else []
             parent_id = node["parent_node_id"]
             statement = node["statement"]
@@ -488,6 +572,7 @@ class ProofMeshService:
                 raise ValueError("; ".join(result.errors))
         with self.db.transaction() as conn:
             current = self._node(conn, node_id)
+            assert_can_manage_task(conn, current["task_id"])
             if current["status"] == "PRUNED" or current["version"] != node["version"]:
                 raise ValueError("node changed during replan")
             now = time.time()
@@ -517,14 +602,16 @@ class ProofMeshService:
         guidance = string(guidance, "guidance", 4096, empty=True)
         guidance = clean_peer_text(guidance)
         with self.db.transaction() as conn:
-            if not conn.execute("UPDATE nodes SET planner_guidance=? WHERE node_id=?", (guidance, node_id)).rowcount:
-                raise KeyError(node_id)
+            node = required(conn, "SELECT task_id FROM nodes WHERE node_id=?", node_id)
+            assert_can_manage_task(conn, node["task_id"])
+            conn.execute("UPDATE nodes SET planner_guidance=? WHERE node_id=?", (guidance, node_id))
         return {"node_id": node_id, "planner_guidance": guidance}
 
     def force_release_node(self, node_id, reason=""):
         string(reason, "reason", 4096, empty=True)
         with self.db.transaction() as conn:
             node = self._node(conn, node_id)
+            assert_can_manage_task(conn, node["task_id"])
             if node["status"] != "LEASED":
                 raise ValueError("node is not leased")
             conn.execute("""UPDATE contribution_sessions SET outcome='FORCE_RELEASED', ended_at=?,
@@ -538,13 +625,44 @@ class ProofMeshService:
     def _imports(imports, children):
         return sorted(set(imports).union(*(c["imports"] for c in children)))
 
+    def update_task_policy(self, task_id, priority=None, tags=None, co_planners=None, dispatch_enabled=None,
+                           owner_planner=_UNSET):
+        with self.db.transaction() as conn:
+            assert_can_manage_task(conn, task_id, change_members=owner_planner is not _UNSET or co_planners is not None)
+            changes = {}
+            if priority is not None:
+                changes["priority"] = bounded_integer(priority, "priority", 100)
+            if tags is not None:
+                changes["tags"] = json.dumps(unique_list(tags, "tags", normalized_tag, 16))
+            if co_planners is not None:
+                changes["co_planners"] = json.dumps(unique_list(co_planners, "co_planners", member_identifier, 32))
+            if dispatch_enabled is not None:
+                changes["dispatch_enabled"] = dispatch_flag(dispatch_enabled)
+            if owner_planner is not _UNSET:
+                changes["owner_planner"] = None if owner_planner is None else member_identifier(owner_planner)
+            if changes:
+                assignments = ", ".join(f"{key}=?" for key in changes)
+                conn.execute(f"UPDATE tasks SET {assignments} WHERE task_id=?", (*changes.values(), task_id))
+            return task_metadata(required(conn, """SELECT task_id,module_name,status,backend,owner_planner,
+                                 co_planners,priority,tags,dispatch_enabled FROM tasks WHERE task_id=?""", task_id))
+
     def list_tasks(self):
         with self.db.transaction(write=False) as conn:
-            return [dict(r) for r in conn.execute("SELECT task_id,module_name,status,backend FROM tasks ORDER BY task_id")]
+            return [task_metadata(row) for row in conn.execute("""
+                WITH active AS (SELECT task_id,node_id,parent_node_id,status FROM nodes WHERE status != 'PRUNED'),
+                parents AS (SELECT DISTINCT parent_node_id FROM active WHERE parent_node_id IS NOT NULL)
+                SELECT t.task_id,t.module_name,t.status,t.backend,t.owner_planner,t.co_planners,t.priority,
+                       t.tags,t.dispatch_enabled,COUNT(*) FILTER (WHERE n.status='OPEN') AS open_nodes,
+                       COUNT(*) FILTER (WHERE n.status='LEASED') AS leased_nodes,
+                       COUNT(*) FILTER (WHERE n.status='VERIFIED' AND p.parent_node_id IS NULL) AS verified_leaves,
+                       COUNT(n.node_id) FILTER (WHERE p.parent_node_id IS NULL) AS total_leaves
+                FROM tasks t LEFT JOIN active n USING(task_id) LEFT JOIN parents p ON p.parent_node_id=n.node_id
+                GROUP BY t.task_id ORDER BY t.task_id""")]
 
     def get_task_overview(self, task_id):
         with self.db.transaction(write=False) as conn:
-            task = required(conn, """SELECT task_id,module_name,frozen_statement,shared_prelude,status,backend,merge_error
+            task = required(conn, """SELECT task_id,module_name,frozen_statement,shared_prelude,status,backend,merge_error,
+                                            owner_planner,co_planners,priority,tags,dispatch_enabled
                                      FROM tasks WHERE task_id=?""", task_id)
             nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,depends_on,
                      claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
@@ -554,7 +672,7 @@ class ProofMeshService:
                 n["depends_on"] = json.loads(n["depends_on"])
                 n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"])
                 n["peer_data_policy"] = PEER_POLICY
-            return {**task, "nodes": nodes}
+            return {**task_metadata(task), "nodes": nodes}
 
     def get_task_credits(self, task_id):
         self.db.reclaim_expired_leases()
@@ -641,6 +759,15 @@ class ProofMeshService:
 
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
                    harness_version="unknown", available_minutes=None, max_verify_attempts=None, token_budget=None):
+        options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
+                                      available_minutes, max_verify_attempts, token_budget)
+        self.db.reclaim_expired_leases()
+        with self.db.transaction() as conn:
+            return self._lease_node(conn, node_id, **options)
+
+    @staticmethod
+    def _claim_options(agent_id, model_family, harness, model_id, harness_version,
+                       available_minutes, max_verify_attempts, token_budget):
         string(agent_id, "agent_id")
         harness = normalize_harness(harness)
         harness_version = normalize_harness_version(harness_version)
@@ -651,40 +778,124 @@ class ProofMeshService:
             max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
         bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
         bounded_integer(token_budget, "token_budget", 2**63 - 1)
+        return dict(agent_id=agent_id, model_family=model_family, model_id=model_id, harness=harness,
+                    harness_version=harness_version, available_minutes=available_minutes,
+                    max_verify_attempts=max_verify_attempts, token_budget=token_budget)
+
+    def _lease_node(self, conn, node_id, *, agent_id, model_family, model_id, harness, harness_version,
+                    available_minutes, max_verify_attempts, token_budget):
+        node = self._node(conn, node_id)
+        if node["status"] != "OPEN":
+            raise ValueError("node is not open")
+        if node["backend"] != self.verifier.backend:
+            raise ValueError("server verifier backend differs from task backend")
+        now = time.time()
+        deadline = now + available_minutes * 60 if available_minutes is not None else None
+        until = lease_expiry(now, self.db.lease_ttl, deadline)
+        claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
+                             harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
+                             session_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
+                             RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
+                             (agent_id, until, model_family, harness, model_id, harness_version,
+                              deadline, max_verify_attempts, token_budget, node_id)).fetchone()
+        start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
+        template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
+                                   node_id=node_id if node["parent_node_id"] else None,
+                                   deps=node["deps"], shared_prelude=node["shared_prelude"])
+        checkpoint = json.loads(node["draft_checkpoint"] or "null")
+        if checkpoint is not None:
+            for key in ("note", "partial_code", "helpers"):
+                if key in checkpoint:
+                    checkpoint[key] = clean_peer_text(checkpoint[key])
+        return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
+                    template=template, signature=sig, lease_expires_at=until,
+                    model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version,
+                    peer_data_policy=PEER_POLICY, budget=session_budget(claim, now),
+                    planner_guidance=node["planner_guidance"],
+                    planner_guidance_policy="Authoritative mathematical strategy from the Planner.",
+                    backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
+                    negative_cache=cache_entries(conn, node_id, node["version"]),
+                    draft_checkpoint=checkpoint)
+
+    def _dispatch_candidates(self, conn, family, required_tags, limit, preferred=None, included=None, excluded=()):
+        tasks = []
+        ranked = []
+        for row in conn.execute("""SELECT task_id,module_name,owner_planner,priority,tags FROM tasks
+                                WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=? ORDER BY task_id""",
+                                (self.verifier.backend,)):
+            task_id = row["task_id"]
+            if task_id in excluded or (included is not None and task_id not in included):
+                continue
+            task = {**row, "tags": json.loads(row["tags"])}
+            if not required_tags.issubset(task["tags"]):
+                continue
+            nodes = conn.execute("""SELECT rowid,node_id,status,depends_on,first_false_family,first_false_version,
+                                  version,draft_checkpoint IS NOT NULL AS has_checkpoint FROM nodes
+                                  WHERE task_id=? AND status!='PRUNED'""", (task_id,)).fetchall()
+            leased = sum(n["status"] == "LEASED" for n in nodes)
+            load = leased / task["priority"]
+            tasks.append(dict(task, active_leased_in_task=leased, fair_share_load=load))
+            verified = {n["node_id"] for n in nodes if n["status"] == "VERIFIED"}
+            dependencies = {n["node_id"]: json.loads(n["depends_on"]) for n in nodes}
+            unblocks = Counter(dep for deps in dependencies.values() for dep in deps)
+            failed = defaultdict(set)
+            for failure in conn.execute("""SELECT n.node_id,c.model_family FROM nodes n JOIN negative_cache c
+                                    ON c.node_id=n.node_id AND c.version=n.version
+                                    WHERE n.task_id=? AND n.status='OPEN'""", (task_id,)):
+                failed[failure["node_id"]].add(failure["model_family"].strip().casefold())
+            for node in nodes:
+                if node["status"] != "OPEN":
+                    continue
+                key = node["node_id"]
+                families = failed[key]
+                if node["first_false_version"] == node["version"] and node["first_false_family"]:
+                    families.add(node["first_false_family"].strip().casefold())
+                diversity = 2 if families else 1
+                if family != "unknown" and family in families:
+                    diversity = 0
+                ready = verified.issuperset(dependencies[key])
+                checkpoint = bool(node["has_checkpoint"])
+                match = preferred == task_id
+                order = (-match, -ready, -diversity, load, -unblocks[key], -checkpoint, -task["priority"], node["rowid"])
+                ranked.append((order, dict(task, node_id=key, deps_ready=ready, diversity_rank=diversity,
+                                           fair_share_load=load, unblock_count=unblocks[key], has_checkpoint=checkpoint,
+                                           preferred_match=match, active_leased_in_task=leased)))
+        top = heapq.nsmallest(limit, ranked, key=lambda item: item[0])
+        return tasks, [item for _, item in top]
+
+    def claim_next_node(self, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
+                        harness_version="unknown", available_minutes=None, max_verify_attempts=None,
+                        token_budget=None, preferred_task_id=None, task_ids=None, required_tags=None, exclude_task_ids=None):
+        options = self._claim_options(agent_id, model_family, harness, model_id, harness_version,
+                                      available_minutes, max_verify_attempts, token_budget)
+        family = options["model_family"].strip().casefold()
+        if preferred_task_id is not None:
+            task_identifier(preferred_task_id)
+        included = None if task_ids is None else set(unique_list(task_ids, "task_ids", task_identifier))
+        excluded = set(unique_list(exclude_task_ids, "exclude_task_ids", task_identifier))
+        tags = set(unique_list(required_tags, "required_tags", normalized_tag, 16))
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
-            node = self._node(conn, node_id)
-            if node["status"] != "OPEN":
-                raise ValueError("node is not open")
-            if node["backend"] != self.verifier.backend:
-                raise ValueError("server verifier backend differs from task backend")
-            now = time.time()
-            deadline = now + available_minutes * 60 if available_minutes is not None else None
-            until = lease_expiry(now, self.db.lease_ttl, deadline)
-            claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
-                                 harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
-                                 session_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
-                                 RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
-                                 (agent_id, until, model_family, harness, model_id, harness_version,
-                                  deadline, max_verify_attempts, token_budget, node_id)).fetchone()
-            start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
-            template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
-                                       node_id=node_id if node["parent_node_id"] else None,
-                                       deps=node["deps"], shared_prelude=node["shared_prelude"])
-            checkpoint = json.loads(node["draft_checkpoint"] or "null")
-            if checkpoint is not None:
-                for key in ("note", "partial_code", "helpers"):
-                    if key in checkpoint:
-                        checkpoint[key] = clean_peer_text(checkpoint[key])
-            return dict(node_id=node_id, depends_on=node["depends_on"], shared_prelude=node["shared_prelude"],
-                        template=template, signature=sig, lease_expires_at=until,
-                        model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version,
-                        peer_data_policy=PEER_POLICY, budget=session_budget(claim, now),
-                        planner_guidance=node["planner_guidance"],
-                        planner_guidance_policy="Authoritative mathematical strategy from the Planner.",
-                        backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
-                        negative_cache=cache_entries(conn, node_id, node["version"]),
-                        draft_checkpoint=checkpoint)
+            _, queue = self._dispatch_candidates(conn, family, tags, 1, preferred_task_id, included, excluded)
+            if not queue:
+                return {"dispatched": False, "node_id": None, "reason": "no claimable open nodes"}
+            winner = queue[0]
+            claim = self._lease_node(conn, winner["node_id"], **options)
+            reason = {key: winner[key] for key in ("deps_ready", "diversity_rank", "fair_share_load",
+                                                   "unblock_count", "has_checkpoint", "preferred_match")}
+            return dict(claim, dispatched=True, task_id=winner["task_id"], module_name=winner["module_name"],
+                        owner_planner=winner["owner_planner"], task_priority=winner["priority"],
+                        task_tags=winner["tags"], dispatch_reason=reason)
+
+    def get_dispatch_queue(self, model_family="unknown", required_tags=None, limit=50):
+        family = string(model_family, "model_family").strip().casefold()
+        tags = set(unique_list(required_tags, "required_tags", normalized_tag, 16))
+        if type(limit) is not int or limit < 1:
+            raise ValueError("limit must be a positive integer")
+        self.db.reclaim_expired_leases()
+        with self.db.transaction(write=False) as conn:
+            tasks, queue = self._dispatch_candidates(conn, family, tags, limit)
+            return dict(backend=self.verifier.backend, active_tasks=tasks, queue=queue)
 
     def renew_lease(self, node_id, agent_id):
         with self.db.transaction() as conn:

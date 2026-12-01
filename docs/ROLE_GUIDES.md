@@ -30,10 +30,10 @@ codex mcp add proofmesh --url http://127.0.0.1:8765/mcp
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-**默认不设时间和 Token 上限。** 从管理员取得 MCP 地址、成员令牌和任务 ID，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`、`max_verify_attempts`、`token_budget`。Token 数供 Agent 自行跟踪。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
+**默认不设时间和 Token 上限。** 从管理员取得 MCP 地址和成员令牌，即可直连开工。如需控制消耗，认领时按需填写 `available_minutes`、`max_verify_attempts`、`token_budget`。Token 数供 Agent 自行跟踪。需要本地时间和调用次数上限时，可选用带 `--max-minutes`、`--max-calls` 的 stdio 代理。无论声明多长时间，超过短租约仍无活动，服务端都会回收节点。
 
 ```text
-请证明任务 [task_id] 的一个开放节点。运行 codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN 注册连接，令牌从私有环境读取。用 list_open_nodes 选题，再以成员名或“成员名:窗口名”作为 agent_id 调用 claim_node。沿用该 ID 到本轮结束，按实际值填 model_id、harness 和 harness_version。只在我指定预算时传相应参数。
+请证明任务 [task_id] 的一个开放节点。运行 codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN 注册连接，令牌从私有环境读取。以成员名或“成员名:窗口名”作为 agent_id。按指定节点工作时用 list_open_nodes 和 claim_node。如由 Host 选题，调用 claim_next_node；只参与指定任务可传 task_ids=[task_id]。成功后使用返回的 node_id。沿用该 ID 到本轮结束，按实际值填 model_id、harness 和 harness_version。只在我指定预算时传相应参数。
 
 claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID 引用这些假设，用 ProofMesh.Shared.<名称> 引用任务共享定义。
 
@@ -49,6 +49,8 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 
 直接证明时，以自己的成员名或自选 agent_id 调用 claim_node、verify_draft、submit_proof。拆题时可在 create_task 或 replan_node 中给出 1–8 个闭合子引理、全新的 node_id 和严格检查的 glue_proof。通过 set_node_guidance 给各节点写权威数学思路，把 task_id 交给群友或本机其他窗口认领。
 
+具名 Planner 建题后自动成为 owner_planner。用 update_task_policy 添加 co_planners、设置 priority、tags 和 dispatch_enabled。协作者可以调度和重规划，转移所有权或改名单由负责人或 admin 操作。用 get_dispatch_queue 查看各任务的队列和负载。
+
 在 create_task 的 shared_prelude 中写共用定义和引理。子题的 depends_on 可引用同任务的活跃节点或本批次排在前面的子题。重拆前检查是否有子树外的节点引用待剪枝的后代。
 
 用 get_task_overview 查看状态、租约和失败线索。遇到卡死的租约，用 force_release_node 保留 checkpoint 并重新开放节点。遇到 NEEDS_REPLAN，可用 replan_node 重拆子树；已有完整证明时，直接传 proof_body 和可选 proof_helpers、contributor、模型及客户端信息，无需等待原持有者。严格验证成功后旧后代会被剪枝。对单个子引理调用此工具，其兄弟节点可继续证明。
@@ -62,6 +64,8 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 
 成员在 `submit_proof`、`submit_refinement`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
 
+所有成员均可用 `GET /api/dispatch/queue` 或 `proofmesh dispatch-queue --url "$BASE"` 查看排队节点。MCP 工具目录中，Prover 有 9 项，Planner 和 Admin 各有 19 项。
+
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 
 准备较高配 Linux 节点（已预装锁定版 Lean 4.36.0 与 Mathlib 缓存）、指向该机的团队域名、可用的 Caddy 和服务管理权限。把下面整段粘给服务器上的 Codex；有受控网关租约时可在最后一步导入首题。
@@ -71,7 +75,7 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 
 1. 执行 git clone https://github.com/zhu-chen/ProofMesh.git 获取最新主分支。建立 Python 3.11+ venv 并用其 python -m pip install . 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
-2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice --provers bob,chen --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
+2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
 3. 按 deploy/proofmesh.service.example 安装并启动 systemd 服务。将 ExecStart 指向 venv 里的程序，参数使用：
 proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlite3 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean

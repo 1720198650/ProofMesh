@@ -20,11 +20,12 @@
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 8 个工具，向 Planner 列出全部 16 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 9 个工具，向 Planner 和 Admin 列出全部 19 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
+| `claim_next_node` | 自动选题并认领，复用 `claim_node` 的租约、署名、预算及交接字段，另附任务信息和排序依据 `dispatch_reason`。 |
 | `claim_node` | 输入 `node_id, agent_id`，可选 `model_family, model_id, harness, harness_version, available_minutes, max_verify_attempts, token_budget`。返回冻结的完整模板、签名、到期时间、验证后端、Top-4 失败记录和最近 checkpoint。 |
 | `renew_lease` | 输入 `node_id, agent_id`，有效持有者续租并获取 `lease_expires_at` 和 `budget`。保留草稿验证次数。 |
 | `verify_draft` | 输入 `node_id, agent_id, proof_body`。以允许 `sorry` 的 L1 检查草稿，续租并返回结构化结果。 |
@@ -38,6 +39,8 @@ Planner 可直接用 MCP 完成整个任务：
 | 工具 | 作用 |
 | --- | --- |
 | `create_task` | 冻结原题，可选 1–8 个子题和经检查的胶水。 |
+| `get_dispatch_queue` | 预览指定模型族和标签下的排名，默认返回前 50 个开放节点。 |
+| `update_task_policy` | 更新负责人、协作者、权重、标签或派发开关，返回更新后的任务元数据。 |
 | `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
 | `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
 | `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
@@ -51,6 +54,16 @@ Planner 可直接用 MCP 完成整个任务：
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+
+## 多 Planner 与自动派发
+
+具名 Planner 创建任务时自动成为 `owner_planner`。负责人或 Admin 可转移所有权和替换 `co_planners` 名单。协作者可重规划、写指导、释放租约和调整调度策略。其他 Planner 可查看或作为 Prover 认领该任务。单令牌或本地无令牌的 Planner 具有集群管理权限。旧任务升级时负责人为空，任一 Planner 均可管理其节点和派发设置，Admin 可为其指定负责人。权限检查与写入共用事务，重规划在编译后再次核对权限。
+
+`POST /api/tasks/<task_id>/policy` 和 `update_task_policy` 只更新传入的字段。`priority` 是 1–100 的整数，默认 10。`tags` 支持至多 16 个小写 ASCII 标签，`co_planners` 至多 32 人。两种列表均按输入顺序去重。`dispatch_enabled=false` 暂停新自动派发，已有租约和手动认领仍可继续。
+
+Host 先回收过期租约，再在同一写事务里选题并认领。候选节点须开放，所属任务须为 ACTIVE、开启派发且与 Host 验证后端相同。`task_ids` 和 `exclude_task_ids` 限定任务范围，`required_tags` 必须全部匹配。在候选中依次优先选择偏好的任务（`preferred_task_id`）、依赖全部 VERIFIED 的节点、其他模型族在当前版本失败过的节点。已知模型族重试自己失败的节点排在未尝试节点之后。随后按任务的活跃租约数除以优先级升序排列，再按可解锁节点数、已有 checkpoint、任务优先级降序，最后按节点入库顺序。没有候选时返回 `dispatched=false`。
+
+任何已认证成员可用 `GET /api/dispatch/queue` 查看同一算法生成的队列快照。可带 `model_family`、重复的 `required_tags` 和 `limit` 查询参数。CLI 使用 `proofmesh dispatch-queue --url "$BASE" --json`。本地 `--db` 模式使用可派发任务的唯一后端；库中混用后端时使用本机默认 verifier，在线队列以 Host 为准。
 
 ## 成员贡献如何计算
 
@@ -94,10 +107,10 @@ Planner 可直接用 MCP 完成整个任务：
 
 闭合命题可跨行。建题、证明及拆分使用 `helpers` 传递节点局部 Lean 声明。导入器的骨架使用 `glue_helpers`，内部映射到建题的 `helpers`。网关可运行 `proofmesh-import-gap --db team.sqlite3 --verifier-backend lean`，或通过 HTTPS POST 到完整建题 URL。
 
-`--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指定令牌文件，也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录运行以下命令生成一个 planner 和两个 prover 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
+`--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指定令牌文件，也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录运行以下命令生成多 Planner、Prover 和 Admin 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
 
 ```sh
-proofmesh init-tokens --planner lead --provers alice,bob --out members.json
+proofmesh init-tokens --planner alice,bob --provers chen,lin --admins lead --out members.json
 ```
 
 成员只通过 HTTP 或远端 stdio 代理连接，数据库和本地 stdio 留给管理员。
