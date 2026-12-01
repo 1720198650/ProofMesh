@@ -97,13 +97,7 @@ Planner 可直接用 MCP 完成整个任务：
 `--tokens-file` 或 `PROOFMESH_TOKENS_FILE` 指定令牌文件，也可用 `PROOFMESH_TOKENS` 传入相同 JSON。每个键为随机生成的内部令牌，值含 `member_id` 和 `role`。planner 可建题和重规划，prover 的写工具仅接受自己的成员名或以“成员名:”开头的客户端 ID。单令牌模式保留 planner 权限。例如，在私有配置目录运行以下命令生成一个 planner 和两个 prover 的令牌文件，再分别向对应成员分发令牌。以服务账户读取该文件。
 
 ```sh
-umask 077
-python3 - <<'PYTHON' > members.json
-import json
-import secrets
-roles = {"lead": "planner", "alice": "prover", "bob": "prover"}
-print(json.dumps({secrets.token_urlsafe(32): {"member_id": m, "role": r} for m, r in roles.items()}))
-PYTHON
+proofmesh init-tokens --planner lead --provers alice,bob --out members.json
 ```
 
 成员只通过 HTTP 或远端 stdio 代理连接，数据库和本地 stdio 留给管理员。
