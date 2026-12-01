@@ -55,7 +55,7 @@ codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 复用团队已验收的 v0.2.1 工作树；新机器从团队仓库 git clone https://github.com/zhu-chen/ProofMesh.git，再检出团队交付的含参与者预算功能的版本。若该提交只在本地，使用团队提供的私有 checkout 或 Git bundle。建立 Python 3.11+ venv 并用其 python -m pip install . 安装。以服务账户在指定 Lean 项目执行 lake env lean --version，确认 4.36.0；用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 执行 git clone https://github.com/zhu-chen/ProofMesh.git 获取最新主分支。建立 Python 3.11+ venv 并用其 python -m pip install . 安装。以服务账户在指定 Lean 项目执行 lake env lean --version，确认 4.36.0；用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
 2. 创建服务账户 proofmesh 和私有状态目录。首装时用 Python secrets.token_urlsafe(32) 为每个成员各生成一个令牌；按 {随机令牌: {"member_id": 成员名, "role": "planner" 或 "prover"}} 写入 /etc/proofmesh/tokens.json。至少一个 planner，其他证明成员为 prover。权限 0600，服务账户可读。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
