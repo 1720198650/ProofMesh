@@ -1,0 +1,196 @@
+"""Goldbach-compatible static file-guard and sub-lemma hygiene utilities.
+
+Mirrors the static guard rules from CGandGameEngineLearner/goldbach-proofs
+(tools/goldbach.py and .github/scripts/outside-guard.mjs) so violations are
+caught at L1 sub-lemma verification rather than at final submission.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+MAX_PROOF_BYTES = 2 * 1024 * 1024  # 2 MiB platform limit
+MAX_COMMUNITY_IMPORTS = 16
+
+_BOUND_L = r"(?<![A-Za-z0-9_])"
+_BOUND_R = r"(?![A-Za-z0-9_])"
+
+_FORBIDDEN_RE = re.compile(
+    "".join(
+        [
+            r'"|[«»]|simproc|builtin_|native|bv_decide|ofReduce|reduceNat|reduceBool',
+            r"|"
+            + _BOUND_L
+            + r"(?:Lean|System|IO|Elab|Meta|Lake|FS|Process|EIO)"
+            + _BOUND_R,
+            r"|_root_"
+            + _BOUND_R
+            + r"|RealWorld|BaseIO|include_str|notation|[A-Za-z0-9_]%|polyrith|initialize|run_cmd|run_tac|run_elab|run_meta|by_elab",
+            r"|"
+            + _BOUND_L
+            + r"elab|"
+            + _BOUND_L
+            + r"macro|"
+            + _BOUND_L
+            + r"syntax"
+            + _BOUND_R
+            + r"|"
+            + _BOUND_L
+            + r"attribute"
+            + _BOUND_R,
+            r"|"
+            + _BOUND_L
+            + r"axiom"
+            + _BOUND_R
+            + r"|"
+            + _BOUND_L
+            + r"opaque"
+            + _BOUND_R
+            + r"|unsafe|"
+            + _BOUND_L
+            + r"partial"
+            + _BOUND_R
+            + r"|sorry|"
+            + _BOUND_L
+            + r"admit"
+            + _BOUND_R,
+            r"|#[a-z_][a-z_]{2,}|implemented_by|extern",
+            r"|`\([a-z]+\||\$\(|%\[|@\[|register_|declare_|lcProof|lcUnreachable|"
+            + _BOUND_L
+            + r"infix|"
+            + _BOUND_L
+            + r"prefix"
+            + _BOUND_R
+            + r"|"
+            + _BOUND_L
+            + r"postfix"
+            + _BOUND_R,
+            r"|set_option|binder_predicate|unif_hint|^\s*add_\w+|unseal|compile_inductive|irreducible_def",
+        ]
+    ),
+    re.MULTILINE,
+)
+
+_LIMIT_OPTION_RE = re.compile(
+    r"set_option (?:maxRecDepth|maxHeartbeats|synthInstance\.maxSize|synthInstance\.maxHeartbeats) [0-9]+ in(?![A-Za-z0-9_])"
+)
+_SIMP_ATTR_RE = re.compile(r"@\[(?:local )?simp\]")
+_GLOBAL_SIMP_RE = re.compile(r"@\[simp\]")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_IMPORT_LINE_RE = re.compile(
+    r"^import ([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*)[ \t]*$"
+)
+_IMPORT_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_])import(?:[^A-Za-z0-9_]|$)")
+_THEOREM_LINE_RE = re.compile(
+    r"^\s*(?:@\[(?:local )?simp\] )?(?:(?:private|protected) )?theorem "
+)
+_COMMUNITY_MODULE_RE = re.compile(r"^Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*$")
+
+
+@dataclass(slots=True)
+class GuardResult:
+    ok: bool
+    errors: list[str] = field(default_factory=list)
+    imports: list[str] = field(default_factory=list)
+    theorem_count: int = 0
+
+
+def normalize_sublemma_hygiene(code: str) -> str:
+    """Downgrade global `@[simp]` to `@[local simp]` inside isolated sub-lemma blocks."""
+    return _GLOBAL_SIMP_RE.sub("@[local simp]", code)
+
+
+def check_lean_source(
+    source: str,
+    *,
+    allowed_imports: set[str] | None = None,
+    require_theorem: bool = True,
+    allow_sorry: bool = False,
+    forbid_global_simp: bool = False,
+    target_module: str | None = None,
+) -> GuardResult:
+    """Validate Lean source text against Goldbach's static file-guard rules."""
+    errors: list[str] = []
+    raw = source.encode("utf-8")
+    if not raw:
+        return GuardResult(ok=False, errors=["proof file is empty"])
+    if len(raw) > MAX_PROOF_BYTES:
+        return GuardResult(
+            ok=False,
+            errors=[f"proof file exceeds {MAX_PROOF_BYTES} bytes (2 MiB)"],
+        )
+    if "\0" in source:
+        errors.append("proof file holds a NUL byte")
+    if _CONTROL_RE.search(source.replace("\r\n", "\n").replace("\n", "")):
+        errors.append("proof file holds control characters")
+    if _INVISIBLE_RE.search(source):
+        errors.append("proof file holds invisible or direction-changing characters")
+
+    lines = [line[:-1] if line.endswith("\r") else line for line in source.split("\n")]
+    imports: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if line.strip() == "":
+            idx += 1
+            continue
+        m = _IMPORT_LINE_RE.match(line)
+        if not m:
+            break
+        mod = m.group(1)
+        imports.append(mod)
+        if allowed_imports is not None:
+            base_ok = mod in {"Mathlib", "Main", "Statements"} or mod.startswith(
+                ("Mathlib.", "Lib.", "New.")
+            )
+            listed_ok = mod in allowed_imports or (
+                "ResearchSupport.GRH" in allowed_imports
+                and mod.startswith("ResearchSupport.GRHSource.")
+            )
+            community_ok = bool(_COMMUNITY_MODULE_RE.fullmatch(mod)) and mod != target_module
+            if not (base_ok or listed_ok or community_ok):
+                errors.append(f"line {idx + 1}: import {mod} is not allowed")
+        idx += 1
+
+    community_imports = [m for m in imports if m.startswith("Conjectures.")]
+    if len(set(community_imports)) > MAX_COMMUNITY_IMPORTS:
+        errors.append(
+            f"community imports ({len(set(community_imports))}) exceed limit of {MAX_COMMUNITY_IMPORTS}"
+        )
+
+    for rest_idx in range(idx, len(lines)):
+        if _IMPORT_WORD_RE.search(lines[rest_idx]):
+            errors.append(
+                f'line {rest_idx + 1}: the word "import" appears after the import header lines'
+            )
+
+    theorem_count = 0
+    for line_no, line in enumerate(lines, 1):
+        if forbid_global_simp and _GLOBAL_SIMP_RE.search(line):
+            errors.append(
+                f"line {line_no}: use @[local simp] instead of global @[simp] inside sub-lemma blocks"
+            )
+        cleaned = _SIMP_ATTR_RE.sub("", _LIMIT_OPTION_RE.sub("", line))
+        if allow_sorry:
+            cleaned = re.sub(r"(?<![A-Za-z0-9_])sorry(?![A-Za-z0-9_])", "", cleaned)
+        bad = _FORBIDDEN_RE.search(cleaned)
+        if bad:
+            tok = bad.group(0).strip()
+            hint = " (use Nat.mod a b instead of a%b)" if re.match(r"^[A-Za-z0-9_]%$", tok) else ""
+            errors.append(
+                f'line {line_no}: "{tok}" is not allowed in a proof file (code or comment){hint}'
+            )
+        if _THEOREM_LINE_RE.match(line):
+            theorem_count += 1
+
+    if require_theorem and theorem_count == 0:
+        errors.append("the file holds no theorem declaration")
+
+    return GuardResult(
+        ok=len(errors) == 0,
+        errors=errors,
+        imports=imports,
+        theorem_count=theorem_count,
+    )

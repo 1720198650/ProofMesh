@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proofmesh"
+version = "0.1.0"
+description = "Microservice-style Logical Agent Cluster for collaborative Lean 4 theorem proving (designed for Goldbach Research)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "zhu-chen" }]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+proofmesh-server = "proofmesh.server:main"
+proofmesh-mcp-stdio = "proofmesh.mcp_stdio:main"
+
+[tool.setuptools.packages.find]
+include = ["proofmesh*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

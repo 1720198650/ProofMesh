@@ -1,0 +1,353 @@
+"""Lease-aware transactions for the seven prover operations and planner helpers."""
+
+import json
+import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from dataclasses import asdict
+
+from .db import FAILURE_CLASSES, ProofMeshDB
+from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene
+from .merger import import_header, merge_task, obligation
+from .verifier import Verifier
+
+IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,79}")
+MODULE = re.compile(r"Conjectures\.[A-Z][A-Za-z0-9]*\.[A-Z][A-Za-z0-9]*")
+
+
+def string(value, name, limit=160, *, empty=False):
+    if not isinstance(value, str) or (not empty and not value.strip()) or len(value.encode()) > limit:
+        raise ValueError(f"invalid {name} (maximum {limit} bytes)")
+    return value
+
+
+def identifier(value):
+    if not isinstance(value, str) or not IDENT.fullmatch(value):
+        raise ValueError("expected a unique ASCII node identifier")
+    return value
+
+
+def proposition(value):
+    value = string(value, "closed proposition", 8192).strip()
+    if len(value.splitlines()) != 1 or any(t in value for t in ("--", "/-", "-/", ":=")):
+        raise ValueError("expected a single-line closed proposition")
+    guard = check_lean_source("theorem goal : " + value + " := by trivial")
+    if not guard.ok:
+        raise ValueError("; ".join(guard.errors))
+    return value
+
+
+def modules(values, target):
+    if not isinstance(values, list) or any(not isinstance(v, str) or not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*", v) for v in values):
+        raise ValueError("invalid imports")
+    result = check_lean_source(import_header(values) + "theorem goal : True := by trivial",
+                               allowed_imports=set(), target_module=target)
+    if not result.ok:
+        raise ValueError("; ".join(result.errors))
+    return sorted(set(values))
+
+
+def child_nodes(specs, imports, target):
+    if not isinstance(specs, list) or not 2 <= len(specs) <= 4:
+        raise ValueError("a refinement requires 2 to 4 child specs")
+    children = []
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get("imports", []), list):
+            raise ValueError("invalid child spec")
+        children.append(dict(node_id=identifier(spec.get("node_id")), statement=proposition(spec.get("statement")),
+                             imports=modules(imports + spec.get("imports", []), target)))
+    if len({c["node_id"] for c in children}) != len(children):
+        raise ValueError("duplicate child identifier")
+    return children
+
+
+def add_children(conn, task_id, parent, children):
+    for child in children:
+        conn.execute("INSERT INTO nodes(node_id,task_id,parent_node_id,statement,imports) VALUES(?,?,?,?,?)",
+                     (child["node_id"], task_id, parent, child["statement"], json.dumps(child["imports"])))
+
+
+def record(conn, node_id, epoch, result, tier="L1"):
+    conn.execute("""INSERT INTO verifications(node_id,lease_epoch,tier,backend,ok,guard_ok,duration_ms,
+                    peak_rss_mb,lean_error_digest,verifiable_fact,compiler_checked) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                 (node_id, epoch, tier, result.backend, result.ok, result.guard_ok, result.duration_ms,
+                  result.peak_rss_mb, result.lean_error_digest, result.verifiable_fact, result.compiler_checked))
+
+
+def required(conn, sql, key):
+    row = conn.execute(sql, (key,)).fetchone()
+    if row is None:
+        raise KeyError(key)
+    return dict(row)
+
+
+def cache_entries(conn, node_id, version, k=4):
+    rows = conn.execute("""SELECT * FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC""",
+                        (node_id, version))
+    seen = set()
+    entries = []
+    for row in rows:
+        key = row["failure_class"], row["strategy_fingerprint"]
+        if key in seen:
+            continue
+        seen.add(key)
+        entry = dict(row)
+        entry["[COMPILER-VERIFIED]"] = {"verifiable_fact": entry.pop("compiler_fact"),
+                                        "lean_error_digest": entry.pop("compiler_digest")}
+        entry["[AGENT-HYPOTHESIS]"] = {name: entry.pop(name) for name in
+                                       ("tried_approach", "lean_error_digest", "verifiable_fact", "recommended_action")}
+        entries.append(entry)
+        if len(entries) == k:
+            break
+    return entries
+
+
+class ProofMeshService:
+    def __init__(self, db: ProofMeshDB, verifier=None):
+        self.db = db
+        self.verifier = verifier or Verifier()
+
+    def create_task(self, module_name, frozen_statement, imports=None, task_id=None, root_node_id=None,
+                    child_specs=None, glue_proof=None):
+        if not isinstance(module_name, str) or not MODULE.fullmatch(module_name):
+            raise ValueError("expected Conjectures.Area.Name")
+        task_id = identifier(task_id if task_id is not None else "task_" + uuid.uuid4().hex)
+        root = identifier(root_node_id if root_node_id is not None else "root_" + uuid.uuid4().hex)
+        statement = proposition(frozen_statement)
+        imports = modules([] if imports is None else imports, module_name)
+        children = [] if child_specs is None else child_nodes(child_specs, imports, module_name)
+        if bool(children) != (glue_proof is not None):
+            raise ValueError("initial children and glue_proof must be supplied together")
+        result = None
+        if children:
+            source, sig = obligation(module_name, statement, self._imports(imports, children),
+                                     string(glue_proof, "glue_proof", MAX_PROOF_BYTES), children)
+            result = self.verifier.verify(source, sig, target_module=module_name)
+            if not result.ok:
+                raise ValueError("; ".join(result.errors))
+        with self.db.transaction() as conn:
+            conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+                            VALUES(?,?,?,?,?)""", (task_id, module_name, statement, json.dumps(imports), self.verifier.backend))
+            conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof)
+                            VALUES(?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
+                                                     "DECOMPOSED" if children else "OPEN", glue_proof))
+            add_children(conn, task_id, root, children)
+            if result:
+                record(conn, root, 0, result)
+        return self.get_task_overview(task_id)
+
+    @staticmethod
+    def _imports(imports, children):
+        return sorted(set(imports).union(*(c["imports"] for c in children)))
+
+    def list_tasks(self):
+        with self.db.transaction(write=False) as conn:
+            return [dict(r) for r in conn.execute("SELECT task_id,module_name,status,backend FROM tasks ORDER BY task_id")]
+
+    def get_task_overview(self, task_id):
+        with self.db.transaction(write=False) as conn:
+            task = required(conn, """SELECT task_id,module_name,frozen_statement,status,backend,merge_error
+                                     FROM tasks WHERE task_id=?""", task_id)
+            nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,
+                     claimed_by,lease_expires_at,contributor,model_family,harness FROM nodes WHERE task_id=? ORDER BY rowid""",
+                                                   (task_id,))]
+            for n in nodes:
+                n["negative_cache"] = cache_entries(conn, n["node_id"], n["version"])
+            return {**task, "nodes": nodes}
+
+    def get_merged_proof(self, task_id):
+        with self.db.transaction(write=False) as conn:
+            return required(conn, "SELECT status,backend,merged_source,merge_error FROM tasks WHERE task_id=?", task_id)
+
+    def list_open_nodes(self, task_id):
+        self.db.reclaim_expired_leases()
+        return [n for n in self.get_task_overview(task_id)["nodes"] if n["status"] == "OPEN"]
+
+    @staticmethod
+    def _node(conn, node_id):
+        node = required(conn, """SELECT n.*,t.module_name,t.backend FROM nodes n JOIN tasks t USING(task_id)
+                                 WHERE node_id=?""", node_id)
+        node["imports"] = json.loads(node["imports"])
+        return node
+
+    def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown"):
+        for name, value in (("agent_id", agent_id), ("model_family", model_family), ("harness", harness)):
+            string(value, name)
+        self.db.reclaim_expired_leases()
+        with self.db.transaction() as conn:
+            node = self._node(conn, node_id)
+            if node["status"] != "OPEN":
+                raise ValueError("node is not open")
+            if node["backend"] != self.verifier.backend:
+                raise ValueError("server verifier backend differs from task backend")
+            until = time.time() + self.db.lease_ttl
+            conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
+                            harness=?,lease_epoch=lease_epoch+1 WHERE node_id=?""",
+                         (agent_id, until, model_family, harness, node_id))
+            template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry")
+            return dict(node_id=node_id, template=template, signature=sig, lease_expires_at=until,
+                        backend=node["backend"], negative_cache=cache_entries(conn, node_id, node["version"]),
+                        draft_checkpoint=json.loads(node["draft_checkpoint"] or "null"))
+
+    @staticmethod
+    def _name(node):
+        return "goal" if node["parent_node_id"] else node["module_name"]
+
+    def _owned(self, conn, node_id, agent_id, epoch=None):
+        node = self._node(conn, node_id)
+        if (node["status"] != "LEASED" or node["claimed_by"] != agent_id or node["lease_expires_at"] <= time.time()
+                or (epoch is not None and epoch != node["lease_epoch"])):
+            raise ValueError("active lease required")
+        if node["backend"] != self.verifier.backend:
+            raise ValueError("server verifier backend differs from task backend")
+        return node
+
+    @contextmanager
+    def _keep_lease_during_compile(self, node):
+        """An in-flight compiler can outlive a short lease. Renew only its original claim."""
+        stop = threading.Event()
+
+        def renew():
+            while not stop.wait(self.db.lease_ttl / 3):
+                with self.db.transaction() as conn:
+                    now = time.time()
+                    changed = conn.execute("""UPDATE nodes SET lease_expires_at=? WHERE node_id=?
+                        AND status='LEASED' AND claimed_by=? AND lease_epoch=? AND lease_expires_at>?""",
+                        (now + self.db.lease_ttl, node["node_id"], node["claimed_by"], node["lease_epoch"], now))
+                    if not changed.rowcount:
+                        return
+
+        worker = threading.Thread(target=renew, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            worker.join()
+
+    def verify_draft(self, node_id, agent_id, proof_body):
+        return self._verify(node_id, agent_id, proof_body, draft=True)
+
+    def submit_proof(self, node_id, agent_id, proof_body):
+        return self._verify(node_id, agent_id, proof_body)
+
+    def submit_refinement(self, node_id, agent_id, child_specs, glue_proof):
+        if child_specs is None:
+            raise ValueError("missing child_specs")
+        return self._verify(node_id, agent_id, glue_proof, specs=child_specs)
+
+    def _verify(self, node_id, agent_id, body, *, draft=False, specs=None):
+        body = normalize_sublemma_hygiene(string(body, "proof term", MAX_PROOF_BYTES))
+        with self.db.transaction() as conn:
+            node = self._owned(conn, node_id, agent_id)
+            children = [] if specs is None else child_nodes(specs, node["imports"], node["module_name"])
+            conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?",
+                         (time.time() + self.db.lease_ttl, node_id))
+        source, sig = obligation(self._name(node), node["statement"], self._imports(node["imports"], children),
+                                 body, children)
+        with self._keep_lease_during_compile(node):
+            result = self.verifier.verify(source, sig, allow_sorry=draft, target_module=node["module_name"])
+        final_source = None
+        with self.db.transaction() as conn:
+            self._owned(conn, node_id, agent_id, node["lease_epoch"])
+            record(conn, node_id, node["lease_epoch"], result)
+            if draft or not result.ok:
+                conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?",
+                             (time.time() + self.db.lease_ttl, node_id))
+            else:
+                add_children(conn, node["task_id"], node_id, children)
+                conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
+                                lease_expires_at=NULL,contributor=? WHERE node_id=?""",
+                             ("DECOMPOSED" if children else "VERIFIED", None if children else body,
+                              body if children else None, agent_id, node_id))
+                if not children:
+                    final_source = self._merge_if_ready(conn, node)
+        if final_source and self.verifier.l2_image:
+            self.run_preflight(node["task_id"])
+        return asdict(result)
+
+    @staticmethod
+    def _merge_if_ready(conn, node):
+        task_id = node["task_id"]
+        if conn.execute("""SELECT 1 FROM nodes WHERE task_id=? AND status NOT IN ('DECOMPOSED','VERIFIED')
+                           LIMIT 1""", (task_id,)).fetchone():
+            return None
+        rows = [{**r, "imports": json.loads(r["imports"])} for r in conn.execute(
+            "SELECT * FROM nodes WHERE task_id=? ORDER BY rowid", (task_id,))]
+        task = required(conn, "SELECT module_name,frozen_statement FROM tasks WHERE task_id=?", task_id)
+        merged = merge_task(task, rows)
+        conn.execute("UPDATE tasks SET status=?,merged_source=?,merge_error=? WHERE task_id=?",
+                     ("MERGED" if merged.ok else "MERGE_FAILED", merged.source if merged.ok else None,
+                      "\n".join(merged.errors) or None, task_id))
+        return merged.source if merged.ok else None
+
+    def run_preflight(self, task_id):
+        with self.db.transaction(write=False) as conn:
+            task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
+            root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
+        if not task["merged_source"]:
+            raise ValueError("task has no merged source")
+        sig = f"theorem {task['module_name']} : {task['frozen_statement']}"
+        result = self.verifier.preflight(task["merged_source"], sig, target_module=task["module_name"])
+        with self.db.transaction() as conn:
+            record(conn, root["node_id"], root["lease_epoch"], result, tier="L2")
+            conn.execute("UPDATE tasks SET status=?,merge_error=? WHERE task_id=?",
+                         ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))
+        return asdict(result)
+
+    def save_checkpoint(self, node_id, agent_id, partial_code, note="", release=False):
+        if not isinstance(release, bool):
+            raise ValueError("release must be boolean")
+        checkpoint = dict(partial_code=string(partial_code, "partial_code", MAX_PROOF_BYTES, empty=True),
+                          note=string(note, "note", 2048, empty=True), agent_id=agent_id)
+        with self.db.transaction() as conn:
+            self._owned(conn, node_id, agent_id)
+            conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?
+                            WHERE node_id=?""", (json.dumps(checkpoint), "OPEN" if release else "LEASED",
+                                                 None if release else agent_id,
+                                                 None if release else time.time() + self.db.lease_ttl, node_id))
+        return {"saved": True, "released": release}
+
+    def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
+                       lean_error_digest="", verifiable_fact="", recommended_action="", model_family="unknown"):
+        if failure_class not in FAILURE_CLASSES:
+            raise ValueError("unknown failure_class")
+        for value in (tried_approach, strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action):
+            string(value, "report text", MAX_PROOF_BYTES, empty=True)
+        approach = " ".join(tried_approach.split())[:240]
+        if not approach:
+            raise ValueError("tried_approach is required")
+        fingerprint = (strategy_fingerprint.strip() or approach.casefold())[:96]
+        with self.db.transaction() as conn:
+            node = self._owned(conn, node_id, agent_id)
+            family = node["model_family"] if model_family == "unknown" else string(model_family, "model_family")
+            if node["model_family"] not in ("unknown", family):
+                raise ValueError("model family differs from claim")
+            family = family.strip().casefold()
+            check = conn.execute("""SELECT * FROM verifications WHERE node_id=? AND lease_epoch=?
+                                    AND tier='L1' ORDER BY run_id DESC LIMIT 1""",
+                                 (node_id, node["lease_epoch"])).fetchone()
+            trusted = check is not None and check["compiler_checked"] and not check["ok"]
+            ver = node["version"]
+            conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND failure_class=?
+                            AND strategy_fingerprint=? AND model_family=?""", (node_id, ver, failure_class, fingerprint, family))
+            conn.execute("""INSERT INTO negative_cache(node_id,version,failure_class,strategy_fingerprint,tried_approach,
+                         lean_error_digest,verifiable_fact,recommended_action,model_family,compiler_fact,compiler_digest)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (node_id, ver, failure_class, fingerprint, approach,
+                         lean_error_digest[:300], verifiable_fact[:180], recommended_action[:180], family,
+                         check["verifiable_fact"] if trusted else "", check["lean_error_digest"] if trusted else ""))
+            conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
+                            SELECT id FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
+                         (node_id, ver, node_id, ver))
+            first = node["first_false_family"] if node["first_false_version"] == ver else None
+            status = "OPEN"
+            if failure_class == "STATEMENT_FALSE" and family != "unknown":
+                if first and first != family:
+                    status = "NEEDS_REPLAN"
+                first = first or family
+            conn.execute("""UPDATE nodes SET status=?,claimed_by=NULL,lease_expires_at=NULL,
+                            first_false_family=?,first_false_version=? WHERE node_id=?""", (status, first, ver, node_id))
+        return {"status": status}

@@ -1,0 +1,63 @@
+# ProofMesh
+
+**A logical agent cluster for collaborative Lean 4 theorem proving**
+
+ProofMesh 让不同时在线的 Claude Code、Cursor 和 Codex 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
+
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、七个 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+
+## 五分钟运行
+
+在仓库根目录执行：
+
+```sh
+python3 examples/run_demo.py
+```
+
+演示启动临时 HTTP 服务，把内部租约缩短到 1 秒。三个模拟客户端通过 MCP 完成掉线回收、失败记录交接和递归拆分，最后打印 `2 + 2 ≤ 8` 的五个 Lean 声明。默认 `backend=mock` 用于演练协作流程。已有 Lean 4 和 Lake 时可用 `python3 examples/run_demo.py --verifier-backend lean` 做真实 L1 编译。
+
+长期运行同一个演示黑板：
+
+```sh
+python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
+```
+
+打开 <http://127.0.0.1:8765/> 查看节点、剩余租期、失败记录与合并证明。客户端连接 `http://127.0.0.1:8765/mcp`。例如：
+
+```sh
+claude mcp add --transport http proofmesh http://127.0.0.1:8765/mcp
+```
+
+安装命令行入口后也可执行：
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+proofmesh-server --db demo.sqlite3 --seed-demo --verifier-backend mock
+```
+
+私有部署通过环境变量 `PROOFMESH_TOKEN` 配置团队令牌，并在 HTTPS 反向代理后提供服务。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
+
+## 掉线后保留了什么
+
+```mermaid
+flowchart LR
+    A[Claude Code / Cursor / Codex] -->|MCP HTTP 或 stdio| B[ProofMesh 服务]
+    B <--> D[(SQLite WAL 黑板)]
+    B --> V[L1 单节点检查]
+    V -->|证明或已检查的拆分| D
+    D -->|叶子全部完成| M[命名空间合并器]
+    M -->|配置预装镜像| L[L2 Docker 全文件编译]
+    D --> W[私有看板]
+```
+
+若几名成员同时填一个证明里的 `sorry`，后续成员往往需要还原前面成员留下的局部变量和 tactic 状态。ProofMesh 把交接点固定为带完整命题和依赖的闭合引理。例如，证明者先提交 `2 + 2 ≤ 4` 和 `4 ≤ 6` 两个子目标以及使用传递性的胶水证明，就可以下线。两个子目标可分别认领。默认 25 分钟租约到期后开放重领，已提交的拆分与保存的草稿都保存在 SQLite 中。
+
+## Goldbach 协作边界
+
+按本仓库的调研报告，真实任务由受控网关持有唯一官方租约和凭据，成员使用内部短租约。未获平台权威核验的源码、KProof、租约和凭据仅在私有环境流转。公开仓库和 CI 只使用玩具题。
+
+合并文件遵守顶部导入、命名空间隔离、禁用占位证明等静态约束。线上提交前还需核对冻结签名、固定工具链、社区依赖传递闭包，完成干净环境编译和官方内核复核。L3 由管理员通过原版 `tools/goldbach.py submit` 执行。本演示的终点是本地合并或已配置的 L2 预检。
+
+[可行性与平台规则依据](feasibility_report.md) · [架构与接口](docs/ARCHITECTURE.md) · [成员接入](docs/MEMBER_ONBOARDING.md) · [贡献指南](CONTRIBUTING.md)
