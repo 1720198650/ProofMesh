@@ -9,7 +9,7 @@
 | 单人全能（房主 + Planner + Prover） | 一台装有 Lean 的机器和一个或多个 Agent 窗口 | 在同一任务上自行拆题、证明并查看合并结果 |
 | Prover（算力／证明成员） | 一段愿意投入的时间和你的 Agent | 连上黑板，认领一个子引理 |
 | Planner（数学拆题人） | 原命题和拆题思路 | 发布子引理，让群友的 Agent 并行认领 |
-| Host / Verifier 管理员（房主） | 较高配 Linux 机器、域名和验证环境 | 通过 HTTPS 访问团队的 Lean 验证服务 |
+| Host / Verifier 管理员（房主） | 较高配 Linux 节点、域名和验证环境 | 通过 HTTPS 访问团队的 Lean 验证服务 |
 
 ## 模式 0：单人全能模式（同时兼任 Verifier 房主 + Planner + Prover · 3 分钟上手，随时可拉人）
 
@@ -56,9 +56,15 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 用 get_merged_proof 取合并状态和证明，用 get_task_credits 取当前证明树的贡献记录。需要本地文件时，用 proofmesh export-merged "$TASK_ID" --url "$BASE" --out Proof.lean 导出，也可在网页控制台下载。向我报告 task_id 和结果。
 ```
 
+### 查看团队贡献
+
+成员可在控制台、`GET /api/leaderboard` 或 `proofmesh leaderboard --url "$BASE"` 查看成果分、最后活动前的服务端会话时长及自报 Token；Planner 还可调用 MCP 的 `get_leaderboard`。验证叶子计 10 分，拆分、跨成员交接和促成重规划的报告也有成果分。活跃时间和自报 Token 的投入分分别封顶 6 和 4 分。
+
+成员在 `submit_proof`、`submit_refinement`、`save_checkpoint` 或 `report_failure`，Planner 在带直接证明或拆分胶水的 `replan_node` 中，可填本次新增的 `tokens_used` 或 `input_tokens`、`output_tokens`。认领后静默离开的窗口获得零活跃时间。
+
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
 
-准备较高配 Linux 机器（已预装锁定版 Lean 4.36.0 与 Mathlib 缓存）、指向该机的团队域名、可用的 Caddy 和服务管理权限。把下面整段粘给服务器上的 Codex；有受控网关租约时可在最后一步导入首题。
+准备较高配 Linux 节点（已预装锁定版 Lean 4.36.0 与 Mathlib 缓存）、指向该机的团队域名、可用的 Caddy 和服务管理权限。把下面整段粘给服务器上的 Codex；有受控网关租约时可在最后一步导入首题。
 
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。

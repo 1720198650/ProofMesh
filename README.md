@@ -80,7 +80,9 @@ proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-back
 
 私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
 
-任务贡献可通过 `GET /api/tasks/<id>/credits` 查看，包含模型、客户端、已验证叶子、已采纳拆分和可复制的 Markdown 署名。
+控制台和 `GET /api/tasks/<id>/credits` 展示成员的验证叶子、已采纳拆分、协助交接及促成重规划的报告，并提供可复制的原始署名。各窗口以冒号前的成员名合计。服务端活跃时间只计到最后一次活动，最多折算 6 分。可选的自报 Token 最多折算 4 分；一个验证叶子值 10 分。
+
+成员可用 `proofmesh leaderboard --url "$BASE"` 或 `GET /api/leaderboard` 查看全榜。房主可用 `proofmesh leaderboard --db team.sqlite3 --json` 导出，Planner 可调用 MCP 工具 `get_leaderboard`。证明提交、拆分、检查点、失败报告和 Planner 重规划均支持按增量填报 `tokens_used`、`input_tokens`、`output_tokens`。
 
 ## 掉线后保留了什么
 

@@ -25,6 +25,7 @@ PLANNER_TOOLS = {
     "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
     "set_node_guidance": "Set or clear authoritative mathematical guidance on a node (4096 UTF-8 bytes).",
     "get_merged_proof": "Fetch the assembled proof, merge status and diagnostics.",
+    "get_leaderboard": "Fetch cross-task member contribution rankings, active time, and self-reported token totals.",
     "get_task_credits": "Fetch contributor credits for the current proof tree.",
 }
 DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS}
@@ -57,6 +58,9 @@ def tool_definition(name):
             schema = {"type": "boolean"}
         elif key in ("available_minutes", "max_verify_attempts"):
             schema = {"type": "integer", "minimum": 1, "maximum": 10080 if key == "available_minutes" else 10000}
+        elif key in ("tokens_used", "input_tokens", "output_tokens"):
+            schema = {"type": "integer", "minimum": 0, "maximum": 2**62,
+                      "description": "Optional self-reported token count for contribution accounting."}
         elif key == "token_budget":
             schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
                       "description": "Advisory token cap for your agent."}

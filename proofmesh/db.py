@@ -7,6 +7,9 @@ import threading
 import time
 from contextlib import contextmanager
 
+from .attribution import canonical_member
+
+
 FAILURE_CLASSES = (
     "STATEMENT_FALSE", "HYPOTHESIS_WEAK", "MISSING_MATHLIB_LEMMA",
     "TACTIC_TIMEOUT", "OOM_BLOWUP", "LOCAL_STUCK",
@@ -46,7 +49,34 @@ CREATE TABLE IF NOT EXISTS verifications (
     duration_ms INTEGER NOT NULL, peak_rss_mb REAL, lean_error_digest TEXT NOT NULL,
     verifiable_fact TEXT NOT NULL, compiler_checked INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS contribution_sessions (
+    session_id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks, node_id TEXT NOT NULL REFERENCES nodes,
+    node_version INTEGER NOT NULL DEFAULT 1, lease_epoch INTEGER NOT NULL DEFAULT 0,
+    agent_id TEXT NOT NULL, member_key TEXT NOT NULL, model_id TEXT NOT NULL DEFAULT 'unknown',
+    model_family TEXT NOT NULL DEFAULT 'unknown', harness TEXT NOT NULL DEFAULT 'unknown',
+    harness_version TEXT NOT NULL DEFAULT 'unknown', started_at REAL NOT NULL, last_activity_at REAL NOT NULL,
+    ended_at REAL, active_seconds REAL NOT NULL DEFAULT 0, verify_calls INTEGER NOT NULL DEFAULT 0,
+    compile_ms INTEGER NOT NULL DEFAULT 0, saved_checkpoint INTEGER NOT NULL DEFAULT 0,
+    reported_input_tokens INTEGER NOT NULL DEFAULT 0, reported_output_tokens INTEGER NOT NULL DEFAULT 0,
+    reported_total_tokens INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL DEFAULT 'ACTIVE'
+);
+CREATE INDEX IF NOT EXISTS contrib_task_member ON contribution_sessions(task_id, member_key);
+CREATE INDEX IF NOT EXISTS contrib_node_epoch ON contribution_sessions(node_id, lease_epoch);
 """
+
+
+def sqlite_count(value):
+    # SQLite coerces oversized decimal TEXT in INTEGER columns to lossy REAL.
+    # Decimal bytes preserve exact counts beyond int64 and round-trip via int().
+    return value if value < 2**63 else str(value).encode("ascii")
+
+
+def start_session(conn, node, epoch, agent_id, model_id, model_family, harness, harness_version, now):
+    conn.execute("""INSERT INTO contribution_sessions(task_id,node_id,node_version,lease_epoch,
+        agent_id,member_key,model_id,model_family,harness,harness_version,started_at,last_activity_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (node["task_id"], node["node_id"], node["version"], epoch,
+        agent_id, canonical_member(agent_id), model_id, model_family, harness, harness_version, now, now))
 
 
 class ProofMeshDB:
@@ -57,6 +87,7 @@ class ProofMeshDB:
         self.lock = threading.RLock()
         self.conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=10)
         self.conn.row_factory = sqlite3.Row
+        self.conn.create_function("add_tokens", 2, lambda a, b: sqlite_count(int(a) + int(b)))
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
@@ -77,6 +108,15 @@ class ProofMeshDB:
             ):
                 if name not in columns:
                     conn.execute(f"ALTER TABLE nodes ADD COLUMN {name} {definition}")
+            # A lease spanning the upgrade starts accounting at the first observable instant.
+            now = time.time()
+            for node in conn.execute("""SELECT * FROM nodes n WHERE status='LEASED' AND NOT EXISTS (
+                    SELECT 1 FROM contribution_sessions s WHERE s.node_id=n.node_id AND s.lease_epoch=n.lease_epoch
+                    AND s.outcome='ACTIVE')"""):
+                start = min(now, node["lease_expires_at"])
+                start_session(conn, node, node["lease_epoch"], node["claimed_by"], node["model_id"],
+                              node["model_family"] or "unknown", node["harness"] or "unknown",
+                              node["harness_version"], start)
             # All ways out of LEASED, including pruning descendants, end the session.
             if "token_budget" not in columns:
                 conn.execute("DROP TRIGGER IF EXISTS clear_participant_budget")
@@ -100,10 +140,15 @@ class ProofMeshDB:
 
     def reclaim_expired_leases(self, now=None):
         with self.transaction() as conn:
+            now = time.time() if now is None else now
             expired = conn.execute("""
                 UPDATE nodes SET status='OPEN', claimed_by=NULL, lease_expires_at=NULL
-                WHERE status='LEASED' AND lease_expires_at<=? RETURNING node_id
-            """, (time.time() if now is None else now,)).fetchall()
+                WHERE status='LEASED' AND lease_expires_at<=? RETURNING node_id, lease_epoch
+            """, (now,)).fetchall()
+            conn.executemany("""UPDATE contribution_sessions SET outcome='EXPIRED', ended_at=?,
+                active_seconds=MAX(0.0,last_activity_at-started_at)
+                WHERE node_id=? AND lease_epoch=? AND outcome='ACTIVE'""",
+                ((now, row["node_id"], row["lease_epoch"]) for row in expired))
         for row in expired:
             logging.getLogger(__name__).info("reclaimed expired lease %s", row["node_id"])
         return len(expired)

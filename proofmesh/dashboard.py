@@ -33,7 +33,11 @@ output{display:block;color:#873a20}.note{color:var(--muted)}[hidden]{display:non
 <section><h2>最近验证</h2><div class="table-wrap"><table><thead><tr><th>节点</th><th>层级</th><th>后端</th><th>结果</th><th>耗时 ms</th><th>峰值 RSS MB</th></tr></thead><tbody id="runs"></tbody></table></div></section>
 <section><h2>失败记录</h2><div id="cache"></div></section>
 <section><div class="row heading"><h2>合并证明</h2><div class="row"><button id="copy-proof">复制源码</button><button id="download">下载 .lean</button></div></div><pre id="proof"></pre></section>
-<section><div class="row heading"><h2>贡献记录</h2><button id="copy-credits">复制鸣谢 Markdown</button></div><pre id="credits"></pre></section>
+<section><h2>本任务成员贡献</h2><div id="task-members" class="table-wrap"></div>
+<div class="row heading"><h2>贡献记录</h2><button id="copy-credits">复制鸣谢 Markdown</button></div><pre id="credits"></pre></section>
+<section><h2>全黑板成员贡献榜</h2>
+<p class="note">[SERVER-MEASURED] 活跃时间从认领计至最后一次活动。[SELF-REPORTED] Token 用量由成员自报。</p>
+<div id="leaderboard" class="table-wrap"></div><details><summary>计分公式</summary><pre id="formula"></pre></details></section>
 </div></main><script>
 const el = id => document.getElementById(id);
 const states = ['OPEN','LEASED','DECOMPOSED','VERIFIED','NEEDS_REPLAN','PRUNED'];
@@ -129,7 +133,29 @@ function renderNodes(nodes, base, role) {
   if (!el('cache').childElementCount) el('cache').textContent = '暂无记录';
   tick();
 }
-function render(task, health, merged, credits, runs, base) {
+function renderMembers(id, members) {
+  const container = el(id);
+  if (!members.length) {
+    container.textContent = '暂无成员贡献';
+    return;
+  }
+  const table = element('table');
+  const heading = table.createTHead().insertRow();
+  for (const label of ['成员', '得分', '占比', '验证叶子', '已采纳拆分', '协助交接', '活跃分钟', '核验次数', '自报 Token'])
+    heading.append(element('th', label));
+  const body = table.createTBody();
+  for (const m of members) {
+    const row = body.insertRow();
+    for (const value of [m.member, m.total_score, m.share_pct + '%', m.verified_leaves, m.accepted_decompositions,
+                         m.assisted_handoffs, m.active_minutes, m.verify_calls, m.self_reported_tokens])
+      row.append(element('td', value));
+  }
+  container.replaceChildren(table);
+}
+function render(task, health, merged, credits, runs, board, base) {
+  renderMembers('task-members', credits.members);
+  renderMembers('leaderboard', board.members);
+  el('formula').textContent = board.scoring_formula;
   el('name').textContent = task.module_name;
   el('state').textContent = task.status + ' · ' + task.backend;
   const active = task.nodes.filter(n => n.status !== 'PRUNED');
@@ -183,11 +209,11 @@ async function update() {
       return;
     }
     const base = '/api/tasks/' + encodeURIComponent(id);
-    const data = await Promise.all([api(base), api(base+'/merged'), api(base+'/credits'), api(base+'/verifications')]);
+    const data = await Promise.all([api(base), api(base+'/merged'), api(base+'/credits'), api(base+'/verifications'), api('/api/leaderboard')]);
     if (seq !== serial) return;
     const view = JSON.stringify([health, ...data]);
     if (view !== lastView) {
-      render(data[0], health, data[1], data[2], data[3], base);
+      render(data[0], health, data[1], data[2], data[3], data[4], base);
       lastView = view;
     }
     el('workspace').hidden = false;

@@ -8,6 +8,7 @@
 | --- | --- |
 | `tasks` | 任务 ID、正式模块名、冻结的闭合命题、导入、验证后端、任务状态、合并正文及错误 |
 | `nodes` | 父子边、闭合命题与导入、版本、状态、租约持有者和到期时间、认领轮次、模型与 harness、已验证证明项或胶水、最近草稿、贡献者和熔断证据 |
+| `contribution_sessions` | 每轮认领的节点版本、成员、模型与客户端、活动时间戳、L1 次数与耗时、检查点标记、自报 Token 和结局 |
 | `negative_cache` | 节点与版本、失败类别、策略指纹、尝试、诊断、建议、模型，以及服务器记录的编译证据 |
 | `verifications` | 节点、认领轮次、层级和后端、检查结果、guard 结果、耗时、可用时的峰值 RSS、短诊断和可核验事实 |
 
@@ -19,7 +20,7 @@
 
 ## MCP 工具
 
-`tools/list` 向 Prover 列出下表的 8 个工具，向 Planner 列出全部 15 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
+`tools/list` 向 Prover 列出下表的 8 个工具，向 Planner 列出全部 16 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
@@ -42,6 +43,7 @@ Planner 可直接用 MCP 完成整个任务：
 | `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
 | `replan_node` | 重新开放、以 1–8 个子题和胶水替换子树，或用 `proof_body` 和可选 `proof_helpers` 直接证明。服务在事务外严格检查证明，成功后原子剪枝、写入署名和证明，并在所有叶子就绪时合并。 |
 | `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
+| `get_leaderboard` | 跨任务成员排名、模型和客户端汇总、总分及公式。 |
 | `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
 
 `proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是可跨行的闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
@@ -49,6 +51,16 @@ Planner 可直接用 MCP 完成整个任务：
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
 失败类别为 `STATEMENT_FALSE`、`HYPOTHESIS_WEAK`、`MISSING_MATHLIB_LEMMA`、`TACTIC_TIMEOUT`、`OOM_BLOWUP`、`LOCAL_STUCK`。每节点每版本最多保留 32 条，按最近记录取四个不同的“失败类别、策略指纹”组合。诊断最多 300 字符。`[COMPILER-VERIFIED]` 来自服务器记录的本轮最近一次实际编译失败，`[AGENT-HYPOTHESIS]` 保存成员的解释和建议。编译失败本身无法证明数学命题为假。模型族由团队客户端申报，`unknown` 不参与熔断计数。
+
+## 成员贡献如何计算
+
+任务与全黑板使用同一公式，分别在所选范围内汇总后应用上限。成员键取 `agent_id` 首个冒号前的名字并去除两端空格。原始署名保留完整的窗口、模型和客户端版本。
+
+- **成果分**按当前树计。每个有署名的验证叶子得 10 分，已采纳拆分得 6 分。成员在同版本留下非空检查点，随后由其他成员完成，可得 3 分。报告 `STATEMENT_FALSE` 后节点版本确实前进且仍在树中，可得 3 分。两项协作指标各自按成员、任务、节点、版本去重。已接纳的正文、胶水及相应 helpers 每 25 个非空行加 1 分，最多 4 分。
+- **服务端时间**从认领计到最后一次续租、核验、保存或提交。静默到期、强制释放和剪枝均止于最后活动，认领后无活动计零。多窗口各自累计会话时间。服务同时给出核验次数与累计耗时。历史数据库沿用已有成果署名，进行中的租约从升级时开始计时。
+- **自报 Token** 可随 `submit_proof`、`submit_refinement`、`save_checkpoint`、`report_failure` 和带证明或胶水的 `replan_node` 填写。每次只报新增用量。`tokens_used` 可单独填写，省略时取 `input_tokens + output_tokens`，缺项按零计；三项同报时总数须覆盖分项。每个字段允许 0 至 2⁶² 的整数。普通提交核验失败时保留会话及核验记录，Token 在成功提交时计入。
+
+投入分为 `min(活跃分钟 / 15, 6) + min(自报 Token / 100000, 4)`，最多 10 分。成果分和投入分各保留两位小数后相加，份额为成员总分占范围内总分的百分比。相同总分依次按成果分、验证叶子、活跃秒数降序和成员名升序排列。`scoring_formula` 随接口响应返回。
 
 ## 接口和权限
 
@@ -58,6 +70,7 @@ Planner 可直接用 MCP 完成整个任务：
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports, shared_prelude` 及成对出现的 `child_specs, glue_proof`。
 - `GET /api/tasks/<id>` 返回节点、租约及失败记录。`GET /api/tasks/<id>/merged` 返回 `status, backend, merged_source, merge_error`。
 - Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
+- `GET /api/leaderboard` 允许 Prover 和 Planner 读取全榜。CLI 使用 `proofmesh leaderboard --url "$BASE"` 或 `--db team.sqlite3`，可加 `--json`。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - `python -m proofmesh.mcp_stdio --db demo.sqlite3 --verifier-backend mock` 直接使用本地黑板。`--url http://127.0.0.1:8765/mcp` 逐条代理到远端。两种方式使用相同的 JSON-RPC 输入和输出。
 

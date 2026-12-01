@@ -8,12 +8,12 @@ import threading
 import time
 import unicodedata
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict
 
-from .attribution import infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
-from .db import FAILURE_CLASSES, ProofMeshDB
+from .attribution import canonical_member, infer_model_family, normalize_harness, normalize_harness_version, normalize_model_id
+from .db import FAILURE_CLASSES, ProofMeshDB, sqlite_count, start_session
 from .guard import MAX_PROOF_BYTES, check_lean_source, normalize_sublemma_hygiene, visible_source
 from .merger import import_header, merge_task, obligation, proof_order, shared_header, theorem_signature
 from .verifier import Verifier
@@ -32,6 +32,28 @@ def bounded_integer(value, name, maximum):
     if value is not None and (type(value) is not int or not 1 <= value <= maximum):
         raise ValueError(f"{name} must be an integer from 1 to {maximum}")
     return value
+
+
+def validate_token_usage(tokens_used=None, input_tokens=None, output_tokens=None):
+    for value in (tokens_used, input_tokens, output_tokens):
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**62):
+            raise ValueError("token counts must be integers from 0 to 2**62")
+    subtotal = (input_tokens or 0) + (output_tokens or 0)
+    if tokens_used is not None and tokens_used < subtotal:
+        raise ValueError("tokens_used must cover input_tokens + output_tokens")
+    return input_tokens or 0, output_tokens or 0, subtotal if tokens_used is None else tokens_used
+
+
+def record_activity(conn, node, now, *, tokens=(0, 0, 0), outcome=None, result=None, checkpoint=False):
+    conn.execute("""UPDATE contribution_sessions SET last_activity_at=?, active_seconds=MAX(0.0,?-started_at),
+        verify_calls=verify_calls+?, compile_ms=compile_ms+?, saved_checkpoint=MAX(saved_checkpoint,?),
+        reported_input_tokens=add_tokens(reported_input_tokens,?),
+        reported_output_tokens=add_tokens(reported_output_tokens,?),
+        reported_total_tokens=add_tokens(reported_total_tokens,?),
+        outcome=COALESCE(?,outcome), ended_at=?
+        WHERE node_id=? AND lease_epoch=? AND outcome='ACTIVE'""",
+        (now, now, int(result is not None), result.duration_ms if result is not None else 0, int(checkpoint),
+         *map(sqlite_count, tokens), outcome, now if outcome else None, node["node_id"], node["lease_epoch"]))
 
 
 def lease_expiry(now, ttl, deadline):
@@ -167,7 +189,7 @@ def prepare_children(active, parent, children):
     return prepared
 
 
-def prune_descendants(conn, node):
+def prune_descendants(conn, node, now):
     descendants = """WITH RECURSIVE descendants(id) AS (
         SELECT node_id FROM nodes WHERE parent_node_id=? AND status!='PRUNED' UNION ALL
         SELECT n.node_id FROM nodes n JOIN descendants d ON n.parent_node_id=d.id WHERE n.status!='PRUNED'
@@ -179,6 +201,9 @@ def prune_descendants(conn, node):
     blocked = [row[0] for row in referenced]
     if blocked:
         raise ValueError("cannot prune node(s) referenced by active depends_on: " + ", ".join(blocked))
+    conn.execute(descendants + """UPDATE contribution_sessions SET outcome='PRUNED_REPLANNED', ended_at=?,
+        active_seconds=MAX(0.0,last_activity_at-started_at)
+        WHERE outcome='ACTIVE' AND (node_id=? OR node_id IN descendants)""", (node["node_id"], now, node["node_id"]))
     conn.execute(descendants + """UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
                                   WHERE node_id IN descendants""", (node["node_id"],))
 
@@ -226,6 +251,119 @@ def cache_entries(conn, node_id, version, k=4):
         if len(entries) == k:
             break
     return entries
+
+
+SCORING_FORMULA = (
+    "[VERIFIED] impact_score = round(verified_leaves * 10 + accepted_decompositions * 6 + "
+    "assisted_handoffs * 3 + useful_replan_triggers * 3 + min(verified_lines / 25, 4), 2); "
+    "effort_score = round(min(active_minutes / 15, 6) [SERVER-MEASURED] + "
+    "min(self_reported_tokens / 100000, 4) [SELF-REPORTED], 2); "
+    "total_score = round(impact_score + effort_score, 2); "
+    "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
+)
+
+
+def _build_contribution_report(conn, task_id=None):
+    """Aggregate current proof-tree impact and all observed sessions in one read snapshot."""
+    counts = defaultdict(Counter)
+    member_models, member_harnesses = defaultdict(set), defaultdict(set)
+    models, harnesses = defaultdict(Counter), defaultdict(Counter)
+    handoffs, triggers = defaultdict(set), defaultdict(set)
+    params = () if task_id is None else (task_id,)
+    scope = "" if task_id is None else " AND n.task_id=?"
+    for row in conn.execute("""SELECT n.contributor,n.status,n.model_id,n.harness,
+            n.verified_body,n.verified_helpers,n.glue_proof,n.glue_helpers FROM nodes n
+            WHERE n.contributor IS NOT NULL AND n.status IN ('VERIFIED','DECOMPOSED')""" + scope, params):
+        member = canonical_member(row["contributor"])
+        model, harness = row["model_id"], row["harness"] or "unknown"
+        member_models[member].add(model)
+        member_harnesses[member].add(harness)
+        leaf = row["status"] == "VERIFIED"
+        metric = "verified_leaves" if leaf else "accepted_decompositions"
+        for group in (counts[member], models[model], harnesses[harness]):
+            group[metric] += 1
+        fields = ("verified_body", "verified_helpers") if leaf else ("glue_proof", "glue_helpers")
+        counts[member]["verified_lines"] += sum(
+            1 for field in fields for line in (row[field] or "").splitlines() if line.strip())
+
+    session_scope = "" if task_id is None else " WHERE s.task_id=?"
+    for row in conn.execute("""SELECT s.*,n.version,n.status,n.contributor FROM contribution_sessions s
+            JOIN nodes n ON n.node_id=s.node_id""" + session_scope, params):
+        member = row["member_key"]
+        metrics = counts[member]
+        model, harness = row["model_id"], row["harness"]
+        member_models[member].add(model)
+        member_harnesses[member].add(harness)
+        for group in (metrics, models[model], harnesses[harness]):
+            group["sessions"] += 1
+            group["active_seconds"] += row["active_seconds"]
+            group["self_reported_tokens"] += int(row["reported_total_tokens"])
+        metrics["verify_calls"] += row["verify_calls"]
+        metrics["compile_ms"] += row["compile_ms"]
+        metrics["self_reported_input_tokens"] += int(row["reported_input_tokens"])
+        metrics["self_reported_output_tokens"] += int(row["reported_output_tokens"])
+        version_key = (row["task_id"], row["node_id"], row["node_version"])
+        if (row["saved_checkpoint"] and row["node_version"] == row["version"]
+                and row["status"] in ("VERIFIED", "DECOMPOSED") and row["contributor"] is not None
+                and canonical_member(row["contributor"]) != member):
+            handoffs[member].add(version_key)
+        if row["outcome"] == "FAILED_FALSE" and row["status"] != "PRUNED" and row["version"] > row["node_version"]:
+            triggers[member].add(version_key)
+
+    members = []
+    for member, metrics in counts.items():
+        leaves = metrics["verified_leaves"]
+        decomps = metrics["accepted_decompositions"]
+        assists, replans = len(handoffs[member]), len(triggers[member])
+        lines = metrics["verified_lines"]
+        seconds = round(metrics["active_seconds"], 1)
+        minutes = round(seconds / 60, 2)
+        tokens = metrics["self_reported_tokens"]
+        impact = round(leaves * 10 + decomps * 6 + assists * 3 + replans * 3 + min(lines / 25, 4), 2)
+        effort = round(min(minutes / 15, 6) + min(tokens / 100_000, 4), 2)
+        members.append(dict(member=member, verified_leaves=leaves, accepted_decompositions=decomps,
+                            verified_lines=lines, assisted_handoffs=assists, useful_replan_triggers=replans,
+                            sessions=metrics["sessions"], active_seconds=seconds, active_minutes=minutes,
+                            verify_calls=metrics["verify_calls"], compile_seconds=round(metrics["compile_ms"] / 1000, 2),
+                            self_reported_input_tokens=metrics["self_reported_input_tokens"],
+                            self_reported_output_tokens=metrics["self_reported_output_tokens"],
+                            self_reported_tokens=tokens, models=sorted(member_models[member] - {"unknown"}) or ["unknown"],
+                            harnesses=sorted(member_harnesses[member] - {"unknown"}) or ["unknown"],
+                            impact_score=impact, effort_score=effort, total_score=round(impact + effort, 2)))
+
+    totals = {key: sum(row[key] for row in members) for key in (
+        "verified_leaves", "accepted_decompositions", "assisted_handoffs", "useful_replan_triggers",
+        "verified_lines", "sessions", "verify_calls", "self_reported_tokens")}
+    totals["active_minutes"] = round(sum(row["active_minutes"] for row in members), 2)
+    totals["compile_seconds"] = round(sum(row["compile_seconds"] for row in members), 2)
+    total = totals["total_score"] = round(sum(row["total_score"] for row in members), 2)
+    for row in members:
+        row["share_pct"] = round(row["total_score"] / total * 100, 1) if total else 0.0
+    members.sort(key=lambda r: (-r["total_score"], -r["impact_score"], -r["verified_leaves"],
+                                -r["active_seconds"], r["member"]))
+
+    def breakdown(groups, label):
+        return [{label: name, "verified_leaves": c["verified_leaves"],
+                 "accepted_decompositions": c["accepted_decompositions"], "sessions": c["sessions"],
+                 "active_minutes": round(c["active_seconds"] / 60, 2), "self_reported_tokens": c["self_reported_tokens"]}
+                for name, c in sorted(groups.items())]
+
+    report = dict(members=members, totals=totals, scoring_formula=SCORING_FORMULA)
+    if task_id is None:
+        report.update(models=breakdown(models, "model_id"), harnesses=breakdown(harnesses, "harness"))
+    return report
+
+
+def member_markdown(members):
+    lines = []
+    for row in members:
+        name = " ".join(clean_peer_text(row["member"]).split())
+        lines.append(f"    {name} | {row['total_score']:.2f} pts ({row['share_pct']:.1f}%) | "
+                     f"{row['verified_leaves']} leaves, {row['accepted_decompositions']} decompositions, "
+                     f"{row['assisted_handoffs']} handoffs, {row['useful_replan_triggers']} replan triggers | "
+                     f"{row['active_minutes']:.2f} active min [SERVER-MEASURED] | "
+                     f"{row['self_reported_tokens']} tokens [SELF-REPORTED]")
+    return lines
 
 
 class ProofMeshService:
@@ -286,7 +424,9 @@ class ProofMeshService:
 
     def replan_node(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
                     glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
-                    model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown"):
+                    model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown",
+                    tokens_used=None, input_tokens=None, output_tokens=None):
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
             active = active_graph(conn, node["task_id"]) if child_specs is not None else []
@@ -322,18 +462,22 @@ class ProofMeshService:
         result = None
         status = "OPEN"
         credit = (None, None, None, "unknown", "unknown")
-        if proof_body is not None:
-            proof_body = normalize_sublemma_hygiene(string(proof_body, "proof_body", MAX_PROOF_BYTES))
+        track_planner = proof_body is not None or (bool(children) and any(
+            value is not None for value in (tokens_used, input_tokens, output_tokens)))
+        if track_planner:
             string(contributor, "contributor")
             model_id = normalize_model_id(model_id)
             model_family = infer_model_family(model_id, string(model_family, "model_family"))
             harness = normalize_harness(harness)
             harness_version = normalize_harness_version(harness_version)
+        if proof_body is not None:
+            proof_body = normalize_sublemma_hygiene(string(proof_body, "proof_body", MAX_PROOF_BYTES))
             credit = (contributor, model_family, harness, model_id, harness_version)
             status = "VERIFIED"
         elif children:
             glue_proof = normalize_sublemma_hygiene(string(glue_proof, "glue_proof", MAX_PROOF_BYTES))
             status = "DECOMPOSED"
+        started_at = time.time()
         if status != "OPEN":
             source, sig = obligation(self._name(node), statement, self._imports(imports, children),
                                      glue_proof if children else proof_body, children,
@@ -346,7 +490,8 @@ class ProofMeshService:
             current = self._node(conn, node_id)
             if current["status"] == "PRUNED" or current["version"] != node["version"]:
                 raise ValueError("node changed during replan")
-            prune_descendants(conn, current)
+            now = time.time()
+            prune_descendants(conn, current, now)
             conn.execute("""UPDATE nodes SET version=version+1,status=?,statement=?,imports=?,glue_proof=?,
                             glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
@@ -356,6 +501,11 @@ class ProofMeshService:
             add_children(conn, node["task_id"], node_id, children)
             if result is not None:
                 record(conn, node_id, current["lease_epoch"], result)
+            if track_planner:
+                start_session(conn, {**current, "version": current["version"] + 1}, current["lease_epoch"],
+                              contributor, model_id, model_family, harness, harness_version, started_at)
+                record_activity(conn, current, now, tokens=tokens, result=result,
+                                outcome="VERIFIED" if proof_body is not None else "PLANNER_REPLAN")
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
             merged = self._merge_if_ready(conn, node) if proof_body else None
@@ -374,8 +524,12 @@ class ProofMeshService:
     def force_release_node(self, node_id, reason=""):
         string(reason, "reason", 4096, empty=True)
         with self.db.transaction() as conn:
-            if self._node(conn, node_id)["status"] != "LEASED":
+            node = self._node(conn, node_id)
+            if node["status"] != "LEASED":
                 raise ValueError("node is not leased")
+            conn.execute("""UPDATE contribution_sessions SET outcome='FORCE_RELEASED', ended_at=?,
+                active_seconds=MAX(0.0,last_activity_at-started_at) WHERE node_id=? AND lease_epoch=?
+                AND outcome='ACTIVE'""", (time.time(), node_id, node["lease_epoch"]))
             conn.execute("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=?",
                          (node_id,))
         return {"node_id": node_id, "status": "OPEN", "released": True, "reason": reason}
@@ -403,6 +557,7 @@ class ProofMeshService:
             return {**task, "nodes": nodes}
 
     def get_task_credits(self, task_id):
+        self.db.reclaim_expired_leases()
         with self.db.transaction(write=False) as conn:
             required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
             rows = conn.execute("""SELECT contributor,model_id,COALESCE(model_family,'unknown') AS model_family,
@@ -415,6 +570,7 @@ class ProofMeshService:
                                             COALESCE(harness,'unknown'),harness_version
                                    ORDER BY contributor,model_id,model_family,harness,harness_version""", (task_id,))
             contributors = [dict(row) for row in rows]
+            report = _build_contribution_report(conn, task_id)
         models, harnesses = Counter(), Counter()
         lines = []
         for row in contributors:
@@ -430,10 +586,23 @@ class ProofMeshService:
             return min(counts, key=lambda name: (-counts[name], name), default="unknown")
 
         model, harness = primary(models), primary(harnesses)
-        summary = ["### ProofMesh attribution", "", "    Primary model: " + model,
+        summary = ["### ProofMesh attribution", "", "    Primary model: " + " ".join(clean_peer_text(model).split()),
                    "    Primary harness: " + " ".join(clean_peer_text(harness).split()), ""]
+        summary.extend(lines or ["No credited contributions yet."])
+        if report["members"]:
+            summary.extend(["", "#### Member contribution breakdown", "", *member_markdown(report["members"])])
         return dict(primary_model=model, primary_harness=harness, contributors=contributors,
-                    attribution_markdown="\n".join(summary + (lines or ["No credited contributions yet."])))
+                    attribution_markdown="\n".join(summary), **report)
+
+    def get_leaderboard(self):
+        self.db.reclaim_expired_leases()
+        with self.db.transaction(write=False) as conn:
+            tasks = conn.execute("""SELECT COUNT(*) AS tasks_total, COUNT(merged_source) AS tasks_merged
+                                    FROM tasks""").fetchone()
+            report = _build_contribution_report(conn)
+        lines = member_markdown(report["members"]) or ["No contributions yet."]
+        markdown = "\n".join(["### ProofMesh leaderboard", "", *lines])
+        return dict(**tasks, **report, leaderboard_markdown=markdown)
 
     def list_verifications(self, task_id, limit=30):
         if type(limit) is not int or limit < 0:
@@ -495,9 +664,10 @@ class ProofMeshService:
             claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                                  harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
                                  session_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
-                                 RETURNING lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
+                                 RETURNING lease_epoch,lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
                                  (agent_id, until, model_family, harness, model_id, harness_version,
                                   deadline, max_verify_attempts, token_budget, node_id)).fetchone()
+            start_session(conn, node, claim["lease_epoch"], agent_id, model_id, model_family, harness, harness_version, now)
             template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
                                        node_id=node_id if node["parent_node_id"] else None,
                                        deps=node["deps"], shared_prelude=node["shared_prelude"])
@@ -522,6 +692,7 @@ class ProofMeshService:
             now = time.time()
             until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
             conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
+            record_activity(conn, node, now)
             node["lease_expires_at"] = until
             return {"lease_expires_at": until, "budget": session_budget(node, now)}
 
@@ -565,15 +736,19 @@ class ProofMeshService:
     def verify_draft(self, node_id, agent_id, proof_body, helpers=""):
         return self._verify(node_id, agent_id, proof_body, helpers=helpers, draft=True)
 
-    def submit_proof(self, node_id, agent_id, proof_body, helpers=""):
-        return self._verify(node_id, agent_id, proof_body, helpers=helpers)
+    def submit_proof(self, node_id, agent_id, proof_body, helpers="",
+                     tokens_used=None, input_tokens=None, output_tokens=None):
+        return self._verify(node_id, agent_id, proof_body, helpers=helpers,
+                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
-    def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers=""):
+    def submit_refinement(self, node_id, agent_id, child_specs, glue_proof, helpers="",
+                          tokens_used=None, input_tokens=None, output_tokens=None):
         if child_specs is None:
             raise ValueError("missing child_specs")
-        return self._verify(node_id, agent_id, glue_proof, helpers=helpers, specs=child_specs)
+        return self._verify(node_id, agent_id, glue_proof, helpers=helpers, specs=child_specs,
+                            tokens=validate_token_usage(tokens_used, input_tokens, output_tokens))
 
-    def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None):
+    def _verify(self, node_id, agent_id, body, *, helpers="", draft=False, specs=None, tokens=(0, 0, 0)):
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             children = [] if specs is None else child_nodes(
@@ -598,17 +773,20 @@ class ProofMeshService:
         with self.db.transaction() as conn:
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
             record(conn, node_id, node["lease_epoch"], result)
+            now = time.time()
             if draft or not result.ok:
-                now = time.time()
+                record_activity(conn, current, now, result=result)
                 current["lease_expires_at"] = lease_expiry(now, self.db.lease_ttl, current["session_deadline_at"])
                 conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (current["lease_expires_at"], node_id))
                 if draft:
                     budget = session_budget(current, now)
             else:
+                outcome = "DECOMPOSED" if children else "VERIFIED"
+                record_activity(conn, current, now, result=result, tokens=tokens, outcome=outcome)
                 add_children(conn, node["task_id"], node_id, children)
                 conn.execute("""UPDATE nodes SET status=?,verified_body=?,glue_proof=?,claimed_by=NULL,
                                 verified_helpers=?,glue_helpers=?,lease_expires_at=NULL,contributor=? WHERE node_id=?""",
-                             ("DECOMPOSED" if children else "VERIFIED", None if children else body,
+                             (outcome, None if children else body,
                               body if children else None, "" if children else helpers, helpers if children else "",
                               agent_id, node_id))
                 if not children:
@@ -649,7 +827,9 @@ class ProofMeshService:
                          ("PREFLIGHT_PASSED" if result.ok else "PREFLIGHT_FAILED", result.lean_error_digest or None, task_id))
         return asdict(result)
 
-    def save_checkpoint(self, node_id, agent_id, partial_code, note="", release=False, helpers=""):
+    def save_checkpoint(self, node_id, agent_id, partial_code, note="", release=False, helpers="",
+                        tokens_used=None, input_tokens=None, output_tokens=None):
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         if not isinstance(release, bool):
             raise ValueError("release must be boolean")
         checkpoint = dict(partial_code=string(partial_code, "partial_code", MAX_PROOF_BYTES, empty=True),
@@ -659,7 +839,10 @@ class ProofMeshService:
             node = self._owned(conn, node_id, agent_id)
             for key in ("note", "partial_code", "helpers"):
                 checkpoint[key] = clean_peer_text(checkpoint[key])
-            until = None if release else lease_expiry(time.time(), self.db.lease_ttl, node["session_deadline_at"])
+            now = time.time()
+            record_activity(conn, node, now, tokens=tokens, outcome="CHECKPOINT" if release else None,
+                            checkpoint=any(checkpoint[key].strip() for key in ("partial_code", "note", "helpers")))
+            until = None if release else lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
             conn.execute("""UPDATE nodes SET draft_checkpoint=?,status=?,claimed_by=?,lease_expires_at=?
                             WHERE node_id=?""", (json.dumps(checkpoint), "OPEN" if release else "LEASED",
                                                  None if release else agent_id,
@@ -667,7 +850,9 @@ class ProofMeshService:
         return {"saved": True, "released": release}
 
     def report_failure(self, node_id, agent_id, failure_class, tried_approach, strategy_fingerprint="",
-                       lean_error_digest="", verifiable_fact="", recommended_action="", model_family="unknown"):
+                       lean_error_digest="", verifiable_fact="", recommended_action="", model_family="unknown",
+                       tokens_used=None, input_tokens=None, output_tokens=None):
+        tokens = validate_token_usage(tokens_used, input_tokens, output_tokens)
         if failure_class not in FAILURE_CLASSES:
             raise ValueError("unknown failure_class")
         for value in (tried_approach, strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action):
@@ -699,6 +884,8 @@ class ProofMeshService:
             conn.execute("""DELETE FROM negative_cache WHERE node_id=? AND version=? AND id NOT IN (
                             SELECT id FROM negative_cache WHERE node_id=? AND version=? ORDER BY id DESC LIMIT 32)""",
                          (node_id, ver, node_id, ver))
+            record_activity(conn, node, time.time(), tokens=tokens,
+                            outcome="FAILED_FALSE" if failure_class == "STATEMENT_FALSE" else "FAILED")
             first = node["first_false_family"] if node["first_false_version"] == ver else None
             status = "OPEN"
             if failure_class == "STATEMENT_FALSE" and family != "unknown":

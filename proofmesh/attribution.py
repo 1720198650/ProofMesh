@@ -15,6 +15,10 @@ UUID_PREFIX = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a
 GATEWAYS = ("openrouter/", "aws/", "bedrock/", "vertex/", "oneapi/", "litellm/")
 
 
+def canonical_member(agent_id: str) -> str:
+    return agent_id.split(":", 1)[0].strip()
+
+
 def normalize_harness(value):
     name = "-".join(value.lower().split()) if isinstance(value, str) else ""
     if name not in HARNESS_NAMES:

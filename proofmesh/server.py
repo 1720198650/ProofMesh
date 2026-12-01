@@ -67,6 +67,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self.reply(200, {"ok": True, "backend": service.verifier.backend,
                                     "role": self.role, "member_id": self.member_id})
+        if path == "/api/leaderboard":
+            return self.reply(200, service.get_leaderboard())
         if path == "/api/tasks":
             return self.reply(200, service.list_tasks())
         if path == "/mcp":

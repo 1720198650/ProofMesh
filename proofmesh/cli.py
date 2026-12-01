@@ -127,14 +127,14 @@ def init_tokens(args):
 
 
 def read_payload(args, resource=""):
-    task = args.task_id
+    task = getattr(args, "task_id", None)
     if args.url:
         if urlsplit(args.url).scheme not in {"http", "https"}:
             raise ValueError("expected an HTTP(S) server URL")
-        url = args.url.rstrip("/") + "/api/tasks"
+        url = args.url.rstrip("/") + ("/api/leaderboard" if resource == "leaderboard" else "/api/tasks")
         if task is not None:
             url += "/" + quote(task, safe="")
-        if resource:
+        if resource and task is not None:
             url += "/" + resource
         headers = {"Authorization": "Bearer " + args.token} if args.token else {}
         with build_opener(import_gap.NoRedirect).open(Request(url, headers=headers), timeout=30) as response:
@@ -143,6 +143,8 @@ def read_payload(args, resource=""):
         raise ValueError(f"database does not exist: {args.db}")
     with closing(ProofMeshDB(args.db)) as db:
         service = ProofMeshService(db)
+        if resource == "leaderboard":
+            return service.get_leaderboard()
         if task is None:
             return service.list_tasks()
         method = {"": service.get_task_overview, "merged": service.get_merged_proof, "credits": service.get_task_credits}
@@ -215,6 +217,14 @@ def credits(args):
         print(data["attribution_markdown"])
 
 
+def leaderboard(args):
+    data = read_payload(args, "leaderboard")
+    if args.json:
+        print_json(data)
+    else:
+        print(data["leaderboard_markdown"])
+
+
 def smoke_test(args):
     start = time.monotonic()
     try:
@@ -249,9 +259,11 @@ def main(argv=None):
     p.add_argument("--force", action="store_true")
     p.add_argument("--print-secrets", action="store_true")
     p.set_defaults(run=init_tokens)
-    for command, handler in (("status", status), ("export-merged", export_merged), ("credits", credits)):
+    for command, handler in (("status", status), ("export-merged", export_merged),
+                             ("credits", credits), ("leaderboard", leaderboard)):
         p = commands.add_parser(command)
-        p.add_argument("task_id", nargs="?" if command == "status" else None)
+        if command != "leaderboard":
+            p.add_argument("task_id", nargs="?" if command == "status" else None)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--db", type=Path)
         source.add_argument("--url", help="base URL of the ProofMesh server")
