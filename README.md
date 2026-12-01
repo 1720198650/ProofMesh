@@ -66,8 +66,17 @@ python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend moc
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e .
-proofmesh-server --db demo.sqlite3 --seed-demo --verifier-backend mock
+proofmesh serve --db demo.sqlite3 --seed-demo --verifier-backend mock
 ```
+
+房主可用 `proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT"` 核对工具链和 Mathlib 缓存，用 `proofmesh smoke-test --backend lean` 在临时黑板演练认领、验证、拆分和合并。默认的 `proofmesh smoke-test` 使用 mock。
+
+```sh
+proofmesh init-tokens --planner alice --provers bob,chen --out team-tokens.json
+proofmesh serve --db team.sqlite3 --tokens-file team-tokens.json --verifier-backend lean
+```
+
+用 `proofmesh status --db team.sqlite3` 查看任务 ID。任务合并后可用 `proofmesh export-merged "$TASK_ID" --db team.sqlite3 --check-axioms --out Proof.lean` 导出经 Lean 公理检查的源码。远程操作可把 `--db team.sqlite3` 换成 `--url "$BASE"`，并通过环境变量 `PROOFMESH_TOKEN` 提供令牌。控制台显示最近验证耗时和峰值内存，Planner 可直接设置指导或释放租约。
 
 私有部署在 HTTPS 反向代理后提供服务，成员使用各自的内部令牌。兼容的单令牌配置 `PROOFMESH_TOKEN` 拥有规划者权限。看板连接表单仅在当前页面使用令牌。三种客户端的配置与接手提示词见[成员接入指南](docs/MEMBER_ONBOARDING.md)。
 

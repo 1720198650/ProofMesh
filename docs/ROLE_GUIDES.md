@@ -53,7 +53,7 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 
 用 get_task_overview 查看状态、租约和失败线索。遇到卡死的租约，用 force_release_node 保留 checkpoint 并重新开放节点。遇到 NEEDS_REPLAN，可用 replan_node 重拆子树；已有完整证明时，直接传 proof_body 和可选 proof_helpers、contributor、模型及客户端信息，无需等待原持有者。严格验证成功后旧后代会被剪枝。对单个子引理调用此工具，其兄弟节点可继续证明。
 
-用 get_merged_proof 取合并状态和证明，用 get_task_credits 取当前证明树的贡献记录。向我报告 task_id 和结果。
+用 get_merged_proof 取合并状态和证明，用 get_task_credits 取当前证明树的贡献记录。需要本地文件时，用 proofmesh export-merged "$TASK_ID" --url "$BASE" --out Proof.lean 导出，也可在网页控制台下载。向我报告 task_id 和结果。
 ```
 
 ## 角色 3：Host / Verifier 管理员（较高配机器房主 · 5 分钟部署）
@@ -63,9 +63,9 @@ claim_node 模板会列出 depends_on 指定的假设及其类型。按节点 ID
 ```text
 请部署团队 ProofMesh。域名=[已解析的域名]，Lean 项目=[含 lakefile 和 Mathlib 缓存的绝对路径]，成员=[planner 成员名和各 prover 成员名]。在本机完成以下操作，凭据仅写入受限文件，不在终端、日志或答复中打印。
 
-1. 执行 git clone https://github.com/zhu-chen/ProofMesh.git 获取最新主分支。建立 Python 3.11+ venv 并用其 python -m pip install . 安装。以服务账户在指定 Lean 项目执行 lake env lean --version，确认 4.36.0；用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
+1. 执行 git clone https://github.com/zhu-chen/ProofMesh.git 获取最新主分支。建立 Python 3.11+ venv 并用其 python -m pip install . 安装。以服务账户执行 proofmesh doctor --lean-project "$PROOFMESH_LEAN_PROJECT" 和 proofmesh smoke-test --backend lean，检查工具链和协作流程。用含 import Mathlib 和 example : True := by trivial 的临时 Lean 文件跑一次 lake env lean，验证缓存可用。
 
-2. 创建服务账户 proofmesh 和私有状态目录。首装时用 Python secrets.token_urlsafe(32) 为每个成员各生成一个令牌；按 {随机令牌: {"member_id": 成员名, "role": "planner" 或 "prover"}} 写入 /etc/proofmesh/tokens.json。至少一个 planner，其他证明成员为 prover。权限 0600，服务账户可读。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
+2. 创建服务账户 proofmesh 和私有状态目录。首装时按实际名单运行 proofmesh init-tokens --planner alice --provers bob,chen --out /etc/proofmesh/tokens.json，生成服务账户可读的 0600 凭据文件。已有凭据时复用。分别准备带成员名标签的私有凭据供管理员分发，群里只需要 MCP 地址与 task_id。
 
 3. 按 deploy/proofmesh.service.example 安装并启动 systemd 服务。将 ExecStart 指向 venv 里的程序，参数使用：
 proofmesh-server --host 127.0.0.1 --port 8765 --db /var/lib/proofmesh/team.sqlite3 --tokens-file /etc/proofmesh/tokens.json --verifier-backend lean

@@ -435,9 +435,22 @@ class ProofMeshService:
         return dict(primary_model=model, primary_harness=harness, contributors=contributors,
                     attribution_markdown="\n".join(summary + (lines or ["No credited contributions yet."])))
 
+    def list_verifications(self, task_id, limit=30):
+        if type(limit) is not int or limit < 0:
+            raise ValueError("limit must be a nonnegative integer")
+        with self.db.transaction(write=False) as conn:
+            required(conn, "SELECT task_id FROM tasks WHERE task_id=?", task_id)
+            rows = conn.execute("""SELECT v.run_id,v.node_id,v.tier,v.backend,v.ok,v.guard_ok,
+                                          v.duration_ms,v.peak_rss_mb,v.verifiable_fact,v.lean_error_digest
+                                   FROM verifications v JOIN nodes n ON n.node_id=v.node_id
+                                   WHERE n.task_id=? ORDER BY v.run_id DESC LIMIT ?""", (task_id, limit))
+            return [{**row, "ok": bool(row["ok"]), "guard_ok": bool(row["guard_ok"])} for row in rows]
+
     def get_merged_proof(self, task_id):
         with self.db.transaction(write=False) as conn:
-            return required(conn, "SELECT status,backend,merged_source,merge_error FROM tasks WHERE task_id=?", task_id)
+            task = required(conn, """SELECT status,backend,module_name,allowed_imports,merged_source,merge_error
+                                     FROM tasks WHERE task_id=?""", task_id)
+            return {**task, "allowed_imports": json.loads(task["allowed_imports"])}
 
     def list_open_nodes(self, task_id):
         self.db.reclaim_expired_leases()

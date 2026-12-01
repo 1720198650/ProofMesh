@@ -64,7 +64,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         service = self.server.service
         if path == "/api/health":
-            return self.reply(200, {"ok": True, "backend": service.verifier.backend})
+            return self.reply(200, {"ok": True, "backend": service.verifier.backend,
+                                    "role": self.role, "member_id": self.member_id})
         if path == "/api/tasks":
             return self.reply(200, service.list_tasks())
         if path == "/mcp":
@@ -74,6 +75,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts[:2] == ["api", "tasks"]:
                 if len(parts) == 3:
                     return self.reply(200, service.get_task_overview(parts[2]))
+                if len(parts) == 4 and parts[3] == "verifications":
+                    return self.reply(200, service.list_verifications(parts[2]))
                 if len(parts) == 4 and parts[3] == "merged":
                     return self.reply(200, service.get_merged_proof(parts[2]))
                 if len(parts) == 4 and parts[3] == "credits":
@@ -162,7 +165,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
@@ -175,7 +178,7 @@ def main():
     parser.add_argument("--token", default=os.environ.get("PROOFMESH_TOKEN"))
     parser.add_argument("--tokens-file", default=os.getenv("PROOFMESH_TOKENS_FILE"))
     parser.add_argument("--seed-demo", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO)
     raw = Path(args.tokens_file).read_text() if args.tokens_file else os.getenv("PROOFMESH_TOKENS")
     tokens = json.loads(raw) if raw is not None else None
