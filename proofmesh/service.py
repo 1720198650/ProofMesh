@@ -1,10 +1,11 @@
-"""Lease-aware transactions for the seven prover operations and planner helpers."""
+"""Lease-aware transactions for prover and planner operations."""
 
 import json
 import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections import Counter
 from contextlib import contextmanager
@@ -41,13 +42,20 @@ def session_budget(node, now):
     deadline = node["session_deadline_at"]
     remaining = (deadline if deadline is not None else node["lease_expires_at"]) - now
     attempts, maximum = node["verify_attempts_used"], node["max_verify_attempts"]
+    token_budget = node["token_budget"]
+    configured = any(limit is not None for limit in (deadline, maximum, token_budget))
     warnings = []
     if deadline is not None and remaining <= 180:
         warnings.append("TIME_LOW")
     if maximum is not None and attempts / maximum >= 0.7:
         warnings.append("VERIFY_BUDGET_LOW")
     return dict(session_deadline_at=deadline, remaining_seconds=max(0, int(remaining)),
-                verify_attempts_used=attempts, max_verify_attempts=maximum, warnings=warnings)
+                verify_attempts_used=attempts, max_verify_attempts=maximum, token_budget=token_budget,
+                lease_policy="rolling_inactivity", limits_configured=configured, warnings=warnings,
+                reminder="" if configured else (
+                    "No time/token cap set (unlimited by default). You may optionally pass available_minutes, "
+                    "max_verify_attempts, or token_budget next time, or configure client-side limits; "
+                    "rolling inactivity lease still applies."))
 
 
 def string(value, name, limit=160, *, empty=False):
@@ -109,9 +117,9 @@ def modules(values, target, allowed_imports=None):
     return values
 
 
-def child_nodes(specs, imports, target, allowed_imports=None):
-    if not isinstance(specs, list) or not 2 <= len(specs) <= 4:
-        raise ValueError("a refinement requires 2 to 4 child specs")
+def child_nodes(specs, imports, target, allowed_imports=None, *, min_children=1, max_children=8):
+    if not isinstance(specs, list) or not min_children <= len(specs) <= max_children:
+        raise ValueError(f"a refinement requires {min_children} to {max_children} child specs")
     children = []
     for spec in specs:
         if not isinstance(spec, dict) or not isinstance(spec.get("imports", []), list):
@@ -211,7 +219,8 @@ class ProofMeshService:
         return self.get_task_overview(task_id)
 
     def replan_node(self, node_id, *, new_statement=None, child_specs=None, glue_proof=None,
-                    glue_helpers="", imports=None):
+                    glue_helpers="", proof_body=None, proof_helpers="", imports=None, contributor="planner",
+                    model_id="unknown", model_family="unknown", harness="unknown", harness_version="unknown"):
         with self.db.transaction(write=False) as conn:
             node = self._node(conn, node_id)
             parent_id = node["parent_node_id"]
@@ -225,6 +234,8 @@ class ProofMeshService:
                         raise ValueError("cannot change statement of a node bound by parent glue; replan the parent instead")
         if node["status"] == "PRUNED" or node["backend"] != self.verifier.backend:
             raise ValueError("replan requires an active node with a matching backend")
+        if proof_body is not None and child_specs is not None:
+            raise ValueError("supply either proof_body or child_specs")
         if (child_specs is None) != (glue_proof is None):
             raise ValueError("child_specs and glue_proof must be supplied together")
         permitted = node["allowed_imports"]
@@ -234,10 +245,28 @@ class ProofMeshService:
         children = [] if child_specs is None else child_nodes(child_specs, imports, target, permitted)
         if helpers.strip() and not children:
             raise ValueError("glue_helpers require a glue proof")
-        if children:
+        proof_helpers = normalize_sublemma_hygiene(string(proof_helpers, "proof_helpers", MAX_PROOF_BYTES, empty=True))
+        if proof_helpers.strip() and proof_body is None:
+            raise ValueError("proof_helpers require a proof_body")
+        result = None
+        status = "OPEN"
+        credit = (None, None, None, "unknown", "unknown")
+        if proof_body is not None:
+            proof_body = normalize_sublemma_hygiene(string(proof_body, "proof_body", MAX_PROOF_BYTES))
+            string(contributor, "contributor")
+            model_id = normalize_model_id(model_id)
+            model_family = infer_model_family(model_id, string(model_family, "model_family"))
+            harness = normalize_harness(harness)
+            harness_version = normalize_harness_version(harness_version)
+            credit = (contributor, model_family, harness, model_id, harness_version)
+            status = "VERIFIED"
+        elif children:
             glue_proof = normalize_sublemma_hygiene(string(glue_proof, "glue_proof", MAX_PROOF_BYTES))
+            status = "DECOMPOSED"
+        if status != "OPEN":
             source, sig = obligation(self._name(node), statement, self._imports(imports, children),
-                                     glue_proof, children, helpers, node_id=node_id if parent_id else None)
+                                     glue_proof if children else proof_body, children,
+                                     helpers if children else proof_helpers, node_id=node_id if parent_id else None)
             result = self.verifier.verify(source, sig, target_module=target, allowed_imports=permitted)
             if not result.ok:
                 raise ValueError("; ".join(result.errors))
@@ -251,18 +280,37 @@ class ProofMeshService:
                             UPDATE nodes SET status='PRUNED',claimed_by=NULL,lease_expires_at=NULL
                             WHERE node_id IN (SELECT id FROM descendants)""", (node_id,))
             conn.execute("""UPDATE nodes SET version=version+1,status=?,statement=?,imports=?,glue_proof=?,
-                            glue_helpers=?,verified_helpers='',verified_body=NULL,first_false_family=NULL,
+                            glue_helpers=?,verified_helpers=?,verified_body=?,first_false_family=NULL,
                             first_false_version=NULL,draft_checkpoint=NULL,claimed_by=NULL,lease_expires_at=NULL,
-                            contributor=NULL,model_family=NULL,harness=NULL,model_id='unknown',
-                            harness_version='unknown' WHERE node_id=?""",
-                         ("DECOMPOSED" if children else "OPEN", statement, json.dumps(imports),
-                          glue_proof, helpers, node_id))
+                            contributor=?,model_family=?,harness=?,model_id=?,harness_version=? WHERE node_id=?""",
+                         (status, statement, json.dumps(imports), glue_proof, helpers, proof_helpers, proof_body,
+                          *credit, node_id))
             add_children(conn, node["task_id"], node_id, children)
-            if children:
-                record(conn, node_id, node["lease_epoch"], result)
+            if result is not None:
+                record(conn, node_id, current["lease_epoch"], result)
             conn.execute("UPDATE tasks SET status='ACTIVE',merged_source=NULL,merge_error=NULL WHERE task_id=?",
                          (node["task_id"],))
+            merged = self._merge_if_ready(conn, node) if proof_body else None
+        if merged and self.verifier.l2_image:
+            self.run_preflight(node["task_id"])
         return self.get_task_overview(node["task_id"])
+
+    def set_node_guidance(self, node_id, guidance):
+        guidance = string(guidance, "guidance", 4096, empty=True)
+        guidance = "".join(c for c in guidance if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf"))
+        with self.db.transaction() as conn:
+            if not conn.execute("UPDATE nodes SET planner_guidance=? WHERE node_id=?", (guidance, node_id)).rowcount:
+                raise KeyError(node_id)
+        return {"node_id": node_id, "planner_guidance": guidance}
+
+    def force_release_node(self, node_id, reason=""):
+        string(reason, "reason", 4096, empty=True)
+        with self.db.transaction() as conn:
+            if self._node(conn, node_id)["status"] != "LEASED":
+                raise ValueError("node is not leased")
+            conn.execute("UPDATE nodes SET status='OPEN',claimed_by=NULL,lease_expires_at=NULL WHERE node_id=?",
+                         (node_id,))
+        return {"node_id": node_id, "status": "OPEN", "released": True, "reason": reason}
 
     @staticmethod
     def _imports(imports, children):
@@ -277,7 +325,7 @@ class ProofMeshService:
             task = required(conn, """SELECT task_id,module_name,frozen_statement,status,backend,merge_error
                                      FROM tasks WHERE task_id=?""", task_id)
             nodes = [dict(r) for r in conn.execute("""SELECT node_id,parent_node_id,status,statement,version,
-                     claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version
+                     claimed_by,lease_expires_at,contributor,model_id,model_family,harness,harness_version,planner_guidance
                      FROM nodes WHERE task_id=? ORDER BY rowid""",
                                                    (task_id,))]
             for n in nodes:
@@ -334,16 +382,17 @@ class ProofMeshService:
         return node
 
     def claim_node(self, node_id, agent_id, model_family="unknown", harness="unknown", model_id="unknown",
-                   harness_version="unknown", available_minutes=None, max_verify_attempts=None):
+                   harness_version="unknown", available_minutes=None, max_verify_attempts=None, token_budget=None):
         string(agent_id, "agent_id")
         harness = normalize_harness(harness)
         harness_version = normalize_harness_version(harness_version)
         model_id = normalize_model_id(model_id)
         model_family = infer_model_family(model_id, string(model_family, "model_family"))
-        bounded_integer(available_minutes, "available_minutes", 1440)
+        bounded_integer(available_minutes, "available_minutes", 10080)
         if max_verify_attempts is None and "PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS" in os.environ:
             max_verify_attempts = int(os.environ["PROOFMESH_DEFAULT_MAX_VERIFY_ATTEMPTS"])
-        bounded_integer(max_verify_attempts, "max_verify_attempts", 100)
+        bounded_integer(max_verify_attempts, "max_verify_attempts", 10000)
+        bounded_integer(token_budget, "token_budget", 2**63 - 1)
         self.db.reclaim_expired_leases()
         with self.db.transaction() as conn:
             node = self._node(conn, node_id)
@@ -356,10 +405,10 @@ class ProofMeshService:
             until = lease_expiry(now, self.db.lease_ttl, deadline)
             claim = conn.execute("""UPDATE nodes SET status='LEASED',claimed_by=?,lease_expires_at=?,model_family=?,
                                  harness=?,model_id=?,harness_version=?,lease_epoch=lease_epoch+1,
-                                 session_deadline_at=?,max_verify_attempts=?,verify_attempts_used=0 WHERE node_id=?
-                                 RETURNING lease_expires_at,session_deadline_at,max_verify_attempts,verify_attempts_used""",
+                                 session_deadline_at=?,max_verify_attempts=?,token_budget=?,verify_attempts_used=0 WHERE node_id=?
+                                 RETURNING lease_expires_at,session_deadline_at,max_verify_attempts,token_budget,verify_attempts_used""",
                                  (agent_id, until, model_family, harness, model_id, harness_version,
-                                  deadline, max_verify_attempts, node_id)).fetchone()
+                                  deadline, max_verify_attempts, token_budget, node_id)).fetchone()
             template, sig = obligation(self._name(node), node["statement"], node["imports"], "by\n  sorry",
                                        node_id=node_id if node["parent_node_id"] else None)
             checkpoint = json.loads(node["draft_checkpoint"] or "null")
@@ -370,9 +419,20 @@ class ProofMeshService:
             return dict(node_id=node_id, template=template, signature=sig, lease_expires_at=until,
                         model_id=model_id, model_family=model_family, harness=harness, harness_version=harness_version,
                         peer_data_policy=PEER_POLICY, budget=session_budget(claim, now),
+                        planner_guidance=node["planner_guidance"],
+                        planner_guidance_policy="Authoritative mathematical strategy from the Planner.",
                         backend=node["backend"], allowed_imports=sorted(node["allowed_imports"]),
                         negative_cache=cache_entries(conn, node_id, node["version"]),
                         draft_checkpoint=checkpoint)
+
+    def renew_lease(self, node_id, agent_id):
+        with self.db.transaction() as conn:
+            node = self._owned(conn, node_id, agent_id)
+            now = time.time()
+            until = lease_expiry(now, self.db.lease_ttl, node["session_deadline_at"])
+            conn.execute("UPDATE nodes SET lease_expires_at=? WHERE node_id=?", (until, node_id))
+            node["lease_expires_at"] = until
+            return {"lease_expires_at": until, "budget": session_budget(node, now)}
 
     @staticmethod
     def _name(node):
@@ -426,7 +486,7 @@ class ProofMeshService:
         with self.db.transaction() as conn:
             node = self._owned(conn, node_id, agent_id)
             children = [] if specs is None else child_nodes(
-                specs, node["imports"], node["module_name"], node["allowed_imports"])
+                specs, node["imports"], node["module_name"], node["allowed_imports"], min_children=2, max_children=4)
             maximum = node["max_verify_attempts"]
             if draft and maximum is not None and node["verify_attempts_used"] >= maximum:
                 raise ValueError("verify attempt budget exhausted; call save_checkpoint(release=True) or report_failure")

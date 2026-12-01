@@ -37,6 +37,7 @@ def row(service, node_id="root"):
 
 def assert_reset(node):
     assert (node["session_deadline_at"], node["max_verify_attempts"], node["verify_attempts_used"]) == (None, None, 0)
+    assert node["token_budget"] is None
 
 
 def test_attribution_validation(service):
@@ -66,7 +67,7 @@ CHILDREN = [{"node_id": name, "statement": "True"} for name in ("aa", "bb")]
 def test_task_credits_http_and_pruning(service):
     assert service.get_task_credits("toy")["contributors"] == []
     agent = dict(agent_id="member", model_id="gpt-5", harness="Codex", harness_version="1.2.0",
-                 available_minutes=5, max_verify_attempts=1)
+                 available_minutes=5, max_verify_attempts=1, token_budget=100)
     assert service.claim_node("root", **agent)["model_family"] == "gpt"
     service.verify_draft("root", "member", "by trivial")
     service.submit_refinement("root", "member", CHILDREN, "by exact aa")
@@ -97,7 +98,7 @@ def test_task_credits_http_and_pruning(service):
 
 
 def test_budget_limits_and_lifecycle(service, monkeypatch):
-    for key, maximum in [("available_minutes", 1440), ("max_verify_attempts", 100)]:
+    for key, maximum in [("available_minutes", 10080), ("max_verify_attempts", 10000), ("token_budget", 2**63 - 1)]:
         for invalid in (True, False, 0, maximum + 1, 3.5, "2"):
             with pytest.raises(ValueError):
                 service.claim_node("root", "a", **{key: invalid})
@@ -106,7 +107,8 @@ def test_budget_limits_and_lifecycle(service, monkeypatch):
     monkeypatch.setattr("proofmesh.service.time.time", lambda: clock)
     budget = service.claim_node("root", "a", available_minutes=4)["budget"]
     assert budget == dict(session_deadline_at=1240, remaining_seconds=240, warnings=[],
-                          max_verify_attempts=2, verify_attempts_used=0)
+                          max_verify_attempts=2, verify_attempts_used=0, token_budget=None,
+                          lease_policy="rolling_inactivity", limits_configured=True, reminder="")
     clock += 60
     service.save_checkpoint("root", "a", "by sorry")
     assert row(service)["lease_expires_at"] == 1240
@@ -121,13 +123,13 @@ def test_budget_limits_and_lifecycle(service, monkeypatch):
     assert row(service)["lease_expires_at"] == clock + 600
     assert service.db.reclaim_expired_leases(clock + 601) == 1
     assert_reset(row(service))
-    service.claim_node("root", "c", available_minutes=1)
+    service.claim_node("root", "c", available_minutes=1, token_budget=200)
     service.report_failure("root", "c", "LOCAL_STUCK", "try induction")
     assert_reset(row(service))
     service.claim_node("root", "d", available_minutes=1)
     service.replan_node("root", child_specs=CHILDREN, glue_proof="by exact aa")
     assert_reset(row(service))
-    service.claim_node("aa", "d", available_minutes=1)
+    service.claim_node("aa", "d", token_budget=300)
     service.replan_node("root")
     assert_reset(row(service, "aa"))
 
@@ -228,6 +230,7 @@ def test_migration_preserves_legacy_lease(tmp_path):
         try:
             node = db.conn.execute("SELECT * FROM nodes").fetchone()
             assert_reset(node)
+            assert node["planner_guidance"] == ""
             assert (node["model_id"], node["harness_version"], node["lease_epoch"]) == ("unknown", "unknown", 7)
             assert node["claimed_by"] == "legacy" and json.loads(node["draft_checkpoint"]) == {"note": "keep"}
         finally:
@@ -274,8 +277,8 @@ def test_stdio_budget_and_graceful_handoff(service, tmp_path, limit):
     assert replies[0]["result"]["protocolVersion"] == "2025-06-18"
     tools = replies[1]["result"]["tools"]
     schema = next(t["inputSchema"] for t in tools if t["name"] == "claim_node")
-    assert len(tools) == 7 and schema["required"] == ["node_id", "agent_id"]
-    for name in ("available_minutes", "max_verify_attempts"):
+    assert schema["required"] == ["node_id", "agent_id"]
+    for name in ("available_minutes", "max_verify_attempts", "token_budget"):
         assert schema["properties"][name]["type"] == "integer" and schema["properties"][name]["minimum"] == 1
     if limit != "minutes":
         assert not replies[2]["result"]["isError"]

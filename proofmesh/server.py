@@ -86,8 +86,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         path = urlsplit(self.path).path
-        replan = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/replan", path)
-        if path not in ("/mcp", "/api/tasks") and not replan:
+        node_route = re.fullmatch(r"/api/tasks/([^/]+)/nodes/([^/]+)/(replan|guidance|release)", path)
+        if path not in ("/mcp", "/api/tasks") and not node_route:
             return self.reply(404, {"error": "not found"})
         if path != "/mcp" and self.role != "planner":
             return self.reply(403, {"error": "planner role required"})
@@ -102,15 +102,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, error(None, -32700, "Parse error"))
         service = self.server.service
         if path == "/mcp":
-            response = dispatch(service, data, member_id=self.member_id if self.role == "prover" else None)
+            response = dispatch(service, data, member_id=self.member_id, role=self.role)
             return self.reply(202 if response is None else 200, response)
         try:
-            if replan:
-                task_id, node_id = replan.groups()
+            if node_route:
+                task_id, node_id, action = node_route.groups()
                 with service.db.transaction(write=False) as conn:
                     if service._node(conn, node_id)["task_id"] != task_id:
                         raise KeyError(node_id)
-                return self.reply(200, service.replan_node(node_id, **data))
+                tool = {"replan": service.replan_node, "guidance": service.set_node_guidance,
+                        "release": service.force_release_node}[action]
+                return self.reply(200, tool(node_id, **data))
             task = service.create_task(**data)
             self.reply(201, task)
         except KeyError:

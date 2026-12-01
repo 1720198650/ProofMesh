@@ -8,7 +8,7 @@ from . import __version__
 from .db import FAILURE_CLASSES
 from .service import ProofMeshService
 
-DESCRIPTIONS = {
+PROVER_TOOLS = {
     "list_open_nodes": "List claimable nodes in a task.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry.",
@@ -16,7 +16,18 @@ DESCRIPTIONS = {
     "submit_refinement": "Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
     "save_checkpoint": "Save a partial proof term and handoff note, optionally releasing the lease.",
     "report_failure": "Record a bounded failure report and release the lease.",
+    "renew_lease": "Renew your rolling inactivity lease without spending a draft verification attempt.",
 }
+PLANNER_TOOLS = {
+    "get_task_overview": "Inspect the proof tree, leases, authoritative guidance and current failure history.",
+    "create_task": "Create a frozen theorem, optionally with 1–8 children and checked glue.",
+    "replan_node": "Replace a subtree with an open node, 1–8 children and glue, or a strictly checked proof.",
+    "force_release_node": "Release a leased node immediately, preserving its checkpoint.",
+    "set_node_guidance": "Set or clear authoritative mathematical guidance on a node (4096 UTF-8 bytes).",
+    "get_merged_proof": "Fetch the assembled proof, merge status and diagnostics.",
+    "get_task_credits": "Fetch contributor credits for the current proof tree.",
+}
+DESCRIPTIONS = {**PROVER_TOOLS, **PLANNER_TOOLS}
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 CHILD_SCHEMA = {
     "type": "object", "required": ["node_id", "statement"], "additionalProperties": False,
@@ -33,13 +44,19 @@ def tool_definition(name):
             continue
         schema = {"type": "string"}
         if key == "child_specs":
-            schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": 2, "maxItems": 4}
+            bounds = (2, 4) if name == "submit_refinement" else (1, 8)
+            schema = {"type": "array", "items": CHILD_SCHEMA, "minItems": bounds[0], "maxItems": bounds[1]}
+        elif key in ("imports", "allowed_imports"):
+            schema = {"type": "array", "items": {"type": "string"}}
         elif key == "helpers":
             schema["description"] = "Node-local Lean declarations available to the proof term."
         elif key == "release":
             schema = {"type": "boolean"}
         elif key in ("available_minutes", "max_verify_attempts"):
-            schema = {"type": "integer", "minimum": 1, "maximum": 1440 if key == "available_minutes" else 100}
+            schema = {"type": "integer", "minimum": 1, "maximum": 10080 if key == "available_minutes" else 10000}
+        elif key == "token_budget":
+            schema = {"type": "integer", "minimum": 1, "maximum": 2**63 - 1,
+                      "description": "Advisory token cap for your agent."}
         elif key == "failure_class":
             schema["enum"] = list(FAILURE_CLASSES)
         if param.default is inspect.Parameter.empty:
@@ -55,7 +72,7 @@ def error(rpc_id, code, message):
     return {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}}
 
 
-def dispatch(service, message, *, member_id=None):
+def dispatch(service, message, *, member_id=None, role="planner"):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return error(None, -32600, "Invalid Request")
     method = message["method"]
@@ -74,17 +91,20 @@ def dispatch(service, message, *, member_id=None):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [tool_definition(name) for name in DESCRIPTIONS]}
+        names = DESCRIPTIONS if role == "planner" else PROVER_TOOLS
+        result = {"tools": [tool_definition(name) for name in names]}
     elif method == "tools/call":
         name, args = params.get("name"), params.get("arguments", {})
         if not isinstance(name, str) or name not in DESCRIPTIONS or not isinstance(args, dict):
             return error(rpc_id, -32602, "Unknown tool or invalid arguments")
+        if name in PLANNER_TOOLS and role != "planner":
+            return error(rpc_id, -32003, "planner role required")
         tool = getattr(service, name)
         try:
             inspect.signature(tool).bind(**args)
         except TypeError as exc:
             return error(rpc_id, -32602, str(exc))
-        if member_id is not None and "agent_id" in args:
+        if role != "planner" and member_id is not None and "agent_id" in args:
             agent = args["agent_id"]
             if not isinstance(agent, str) or (agent != member_id and not agent.startswith(member_id + ":")):
                 return error(rpc_id, -32003, "agent_id does not belong to authenticated member")

@@ -14,7 +14,8 @@ from .rpc import dispatch, error
 from .service import ProofMeshService
 from .verifier import Verifier
 
-BUDGETED_TOOLS = ("claim_node", "verify_draft", "submit_proof", "submit_refinement")
+BUDGETED_TOOLS = ("claim_node", "renew_lease", "verify_draft", "submit_proof", "submit_refinement",
+                  "create_task", "replan_node")
 BUDGET_MESSAGE = "Local participant budget exceeded; call save_checkpoint(release=True) or report_failure and stop"
 
 

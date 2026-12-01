@@ -74,7 +74,7 @@ def test_http_mcp_and_rest(tmp_path):
         assert http(base, "/mcp", rpc("notifications/initialized", id=None), token) == (202, b"")
         assert call("ping")["result"] == {}
         tools = call("tools/list")["result"]["tools"]
-        assert {t["name"] for t in tools} == set(DESCRIPTIONS) and len(tools) == 7
+        assert {t["name"] for t in tools} == set(DESCRIPTIONS)
         assert all(t["inputSchema"]["type"] == "object" for t in tools)
         result = call("tools/call", {"name": "list_open_nodes", "arguments": {"task_id": TASK}})["result"]
         assert len(json.loads(result["content"][0]["text"])) == 2
@@ -108,7 +108,7 @@ def test_stdio_mcp(tmp_path, mode):
                               input="\n".join(map(json.dumps, messages)) + "\n", check=True, timeout=10)
     replies = [json.loads(line) for line in proc.stdout.splitlines()]
     assert [r["id"] for r in replies] == [1, 2, 3]
-    assert len(replies[1]["result"]["tools"]) == 7
+    assert {t["name"] for t in replies[1]["result"]["tools"]} == set(DESCRIPTIONS)
     assert json.loads(replies[2]["result"]["content"][0]["text"])["node_id"] == "sub_1"
 
 

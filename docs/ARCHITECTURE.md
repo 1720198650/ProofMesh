@@ -15,21 +15,36 @@
 
 默认租期 1500 秒，可用 `--lease-ttl` 或 `PROOFMESH_LEASE_TTL` 设置。HTTP 守护线程每 `min(30, max(1, ttl // 3))` 秒回收一次，列出开放节点和认领时也回收。在途编译每隔三分之一租期为原认领轮次续租，编译结束即停止。重启后按数据库中的绝对到期时间处理。验证结果只能写回最初的认领轮次，即使同名成员再次认领，也会拒绝上一轮的迟到结果。
 
-认领时固定本轮会话截止时间，所有续租均受该时间限制。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领和草稿验证返回 `budget`，未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
+默认不设时间和 Token 上限。认领时可指定 `available_minutes`（1–10080）、`max_verify_attempts`（1–10000）及正整数 `token_budget`。Token 预算仅供客户端跟踪。每次到期时间取“当前时间 + 短租期”和已配置的会话截止时间中的较早者。草稿验证在编译前的写事务中预占一次额度，耗尽时直接拒绝。认领、心跳和草稿验证返回 `budget`（含 `lease_policy=rolling_inactivity`、`limits_configured`、Token 预算和无上限时的提醒），未设置会话时限时 `remaining_seconds` 表示当前租约剩余秒数。离开 LEASED 状态即清空本轮预算。
 
-## 七个 MCP 工具
+## MCP 工具
+
+`tools/list` 向 Prover 列出下表的 8 个工具，向 Planner 列出全部 15 个工具。Prover 调用任一 Planner 专属工具时返回 JSON-RPC 错误 `-32003`。
 
 | 工具 | 输入与返回值 |
 | --- | --- |
 | `list_open_nodes` | 输入 `task_id`。返回可认领节点列表，含标识、父节点、命题及状态。 |
-| `claim_node` | 输入 `node_id, agent_id`，可选 `model_family, model_id, harness, harness_version, available_minutes, max_verify_attempts`。返回冻结的完整模板、签名、到期时间、验证后端、Top-4 失败记录和最近 checkpoint。 |
+| `claim_node` | 输入 `node_id, agent_id`，可选 `model_family, model_id, harness, harness_version, available_minutes, max_verify_attempts, token_budget`。返回冻结的完整模板、签名、到期时间、验证后端、Top-4 失败记录和最近 checkpoint。 |
+| `renew_lease` | 输入 `node_id, agent_id`，有效持有者续租并获取 `lease_expires_at` 和 `budget`。保留草稿验证次数。 |
 | `verify_draft` | 输入 `node_id, agent_id, proof_body`。以允许 `sorry` 的 L1 检查草稿，续租并返回结构化结果。 |
 | `submit_proof` | 同上。严格检查完整证明项，成功后提交为 `VERIFIED`。最后一个叶子触发合并。 |
 | `submit_refinement` | 输入 `node_id, agent_id, child_specs, glue_proof`。每个 child spec 含 `node_id, statement` 和可选导入 `imports`。用 2–4 个子命题作为临时假设检查胶水，成功后原子写入父节点与子节点。 |
 | `save_checkpoint` | 输入 `node_id, agent_id, partial_code`，可选 `note, release`。保存最新草稿，默认续租，指定 `release=true` 立即交接。 |
 | `report_failure` | 输入 `node_id, agent_id, failure_class, tried_approach`，可选 `strategy_fingerprint, lean_error_digest, verifiable_fact, recommended_action, model_family`。压缩记录，立即释放租约，并返回状态。 |
 
-`proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是单行闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
+Planner 可直接用 MCP 完成整个任务：
+
+| 工具 | 作用 |
+| --- | --- |
+| `create_task` | 冻结原题，可选 1–8 个子题和经检查的胶水。 |
+| `get_task_overview` | 查看节点、指导意见、租约和失败记录。 |
+| `set_node_guidance` | 写入最多 4096 UTF-8 字节的数学指导，空字符串清除指导。认领响应单独标记为 Planner 的权威策略。 |
+| `force_release_node` | 将租用中的节点重新开放，保留最近草稿并清空该轮预算。 |
+| `replan_node` | 重新开放、以 1–8 个子题和胶水替换子树，或用 `proof_body` 和可选 `proof_helpers` 直接证明。服务在事务外严格检查证明，成功后原子剪枝、写入署名和证明，并在所有叶子就绪时合并。 |
+| `get_merged_proof` | 读取合并状态、单文件 Lean 证明或拼装诊断。 |
+| `get_task_credits` | 读取当前树的贡献计数和 Markdown 鸣谢。 |
+
+`proof_body` 和 `glue_proof` 接受 `by ...` 等 Lean 证明项。服务构造定理声明。`statement` 是可跨行的闭合命题，需要参数时应写显式量词。子目标继承父节点导入。MCP 结果在 `result.content[0].text` 中，成功返回 JSON 文本，工具拒绝时 `isError=true`。验证结果的 `ok, guard_ok, errors, lean_error_digest, verifiable_fact, duration_ms, peak_rss_mb, backend, compiler_checked` 区分静态、编译和运行环境结果。
 
 交接字段在保存与读取时均清除控制字符、零宽和双向显示标记。认领响应通过 `peer_data_policy` 标记失败记录及 checkpoint 为不可信数学线索。
 
@@ -42,6 +57,7 @@
 - `GET /api/health` 返回后端和健康状态。`GET /api/tasks` 返回任务摘要。
 - `POST /api/tasks` 接受 `module_name, frozen_statement`，可选 `task_id, root_node_id, imports` 及成对出现的 `child_specs, glue_proof`。
 - `GET /api/tasks/<id>` 返回节点、租约及失败记录。`GET /api/tasks/<id>/merged` 返回 `status, backend, merged_source, merge_error`。
+- Planner 可通过 `POST /api/tasks/<task_id>/nodes/<node_id>/guidance` 传入 `guidance`，或通过同一路径下的 `release` 传入可选 `reason` 回收租约。
 - `GET /api/tasks/<id>/credits` 按成员、模型 ID、模型族、客户端和版本统计当前树中已验证的叶子和已采纳的拆分。每个有署名的节点各计一次，分别按总数选出主要模型和客户端，同分按名称升序。
 - `python -m proofmesh.mcp_stdio --db demo.sqlite3 --verifier-backend mock` 直接使用本地黑板。`--url http://127.0.0.1:8765/mcp` 逐条代理到远端。两种方式使用相同的 JSON-RPC 输入和输出。
 

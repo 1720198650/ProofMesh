@@ -64,8 +64,8 @@ def test_replace_dead_subtree(svc):
 
 
 @contextmanager
-def team_server(svc, tokens):
-    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, tokens=tokens) as server:
+def team_server(svc, tokens=None, *, token=None):
+    with ProofMeshHTTPServer(("127.0.0.1", 0), svc, token=token, tokens=tokens) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:

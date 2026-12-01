@@ -4,19 +4,21 @@
 
 ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力证明同一个 Lean 4 定理。成员领取闭合子引理，可以提交完整证明，也可以先证明“这些更小的子引理足以推出我的目标”，再把子任务留给下一班。服务将整棵证明树拼成一个单文件。
 
-仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、七个 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
+仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、按角色提供的 MCP 工具（Prover 8 个，Planner 15 个），以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
-**第一次加入？** 选「证明成员」「数学拆题人」或「服务器管理员」，把对应的一段提示词交给 Codex 即可开始。[五分钟角色指南](docs/ROLE_GUIDES.md)
+一台机器即可兼任房主、Planner 和 Prover。Planner 使用同一 MCP 端点自主证明、拆分 1–8 个子引理、写指导意见、回收租约，以及取回合并证明和鸣谢。可把单人模式或相应团队角色的提示词直接交给 Codex。[五分钟角色指南](docs/ROLE_GUIDES.md)
 
 ## Codex CLI 快速接入
 
 从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN`、任务 ID 和成员 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
 
-直接连接 Streamable HTTP：
+**默认不设时间和 Token 上限。** Codex 可直接连接 Streamable HTTP 开工：
 
 ```sh
 codex mcp add proofmesh --url "$PROOFMESH_URL" --bearer-token-env-var PROOFMESH_TOKEN
 ```
+
+需要预算时可在认领时声明 `available_minutes`、`max_verify_attempts` 或供 Agent 自行跟踪的 `token_budget`。无论声明多长时间，服务端都会在不活跃超过短租约（默认 25 分钟）后回收节点。长时间推导时请在到期前调用 `renew_lease`。
 
 需要本地时间和调用次数上限时，先安装 ProofMesh 命令行入口，再注册 stdio 代理：
 
@@ -29,7 +31,7 @@ codex mcp add proofmesh -- proofmesh-mcp-stdio --url "$PROOFMESH_URL" --max-minu
 把任务、成员和实际使用的规范模型 ID 分别填入 `TASK_ID`、`MEMBER_ID`、`MODEL_ID` 后运行：
 
 ```sh
-codex exec --model "$MODEL_ID" "按 docs/MEMBER_ONBOARDING.md 的 Standard Prover System Prompt 处理任务 $TASK_ID。agent_id=$MEMBER_ID，harness=codex，model_id=$MODEL_ID。认领时设 available_minutes=20、max_verify_attempts=5。"
+codex exec --model "$MODEL_ID" "按 docs/MEMBER_ONBOARDING.md 的 Standard Prover System Prompt 处理任务 $TASK_ID。agent_id=$MEMBER_ID，harness=codex，model_id=$MODEL_ID。"
 ```
 
 ## Claude Code
@@ -56,7 +58,7 @@ python3 examples/run_demo.py
 python3 -m proofmesh.server --db demo.sqlite3 --seed-demo --verifier-backend mock
 ```
 
-打开 <http://127.0.0.1:8765/> 查看节点、剩余租期、失败记录与合并证明。客户端连接 `http://127.0.0.1:8765/mcp`。
+打开 <http://127.0.0.1:8765/> 查看节点、规划指导、剩余租期、失败记录、合并证明与贡献记录。客户端连接 `http://127.0.0.1:8765/mcp`。
 
 安装命令行入口后也可执行：
 
