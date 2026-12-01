@@ -1,5 +1,7 @@
 # 五分钟接入 ProofMesh
 
+**想直接开工？** 证明成员、拆题人和服务器管理员各有一段可复制的 Agent 提示词。[按角色上手](ROLE_GUIDES.md)
+
 从管理员处取得私有 MCP URL、团队令牌和任务 ID。下面使用本机演示 URL，远端部署时替换为团队 HTTPS 地址。请通过环境变量或客户端私有配置传入令牌。演示任务 ID 为 `even_sum_bound`。通过 HTTP 或 stdio 代理使用远端 verifier 时，成员电脑无需安装 Lean。
 
 ## Codex CLI 快速接入

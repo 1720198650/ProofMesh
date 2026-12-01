@@ -6,6 +6,8 @@ ProofMesh 让不同时在线的 Codex CLI、Claude Code 和 Cursor 成员接力�
 
 仓库提供 Python 3.11+ 标准库实现、SQLite 黑板、HTTP 看板、七个 MCP 工具，以及公开玩具定理 `Conjectures.Demo.EvenSumBound` 的完整演示。
 
+**第一次加入？** 选「证明成员」「数学拆题人」或「服务器管理员」，把对应的一段提示词交给 Codex 即可开始。[五分钟角色指南](docs/ROLE_GUIDES.md)
+
 ## Codex CLI 快速接入
 
 从团队取得 MCP 地址 `PROOFMESH_URL`、成员令牌 `PROOFMESH_TOKEN`、任务 ID 和成员 ID。私有服务可任选一种连接方式。在启动 Codex 的 shell 中设置环境变量。
